@@ -110,11 +110,12 @@ function cartonFromSeed(serie, n) {
   return [0, 5, 10].map((k) => x.slice(k, k + 5).sort((p, q) => p - q));
 }
 function verifyCarton(g, b) {
-  let rows = null, ref = '';
+  let rows = null, ref = '', buyer = '';
   if (b.num !== undefined && b.num !== '' && b.num !== null) {
     const n = Math.round(Number(b.num));
     if (!Number.isInteger(n) || n < 1 || n > 99999) return { error: 'bad_num' };
     rows = cartonFromSeed(g.serie, n); ref = `${g.serie}-${String(n).padStart(4, '0')}`;
+    const sale = g.sales.find((x) => n >= x.from && n <= x.to); buyer = sale ? sale.buyer : '';
   } else if (Array.isArray(b.numbers)) {
     let v = b.numbers;
     if (v.length === 15 && !Array.isArray(v[0])) v = [v.slice(0, 5), v.slice(5, 10), v.slice(10, 15)];
@@ -127,7 +128,7 @@ function verifyCarton(g, b) {
   const marks = rows.map((r) => r.map((n) => set.has(n)));
   const lines = marks.filter((r) => r.every(Boolean)).length;
   const missing = rows.flat().filter((n) => !set.has(n));
-  return { ok: lines >= need, lines, need, phase, rows, marks, ref, missing: missing.length, drawnCount: g.drawn.length };
+  return { ok: lines >= need, lines, need, phase, rows, marks, ref, buyer, missing: missing.length, drawnCount: g.drawn.length };
 }
 // Modifiable tant que rien n'est tiré (ou si le joueur attend la manche suivante) => personne ne peut changer ses cartons en cours de jeu
 function editable(g, p) { return g.state !== 'ended' && (g.drawn.length === 0 || p.waiting); }
@@ -158,6 +159,9 @@ function createGame(opts) {
     checkMarks: opts.checkMarks,
     suspense: opts.suspense,
     autoInterval: opts.autoInterval,
+    tombola: null, tombolaLog: [], lucky: null, luckyHit: null, reactions: true, music: 'off', musicUrl: '',
+    sales: [], parties: [], partie: 1,
+    teams: { on: false, names: [] }, autoMark: 'player', checkpoints: [], autoAt: 0,
     hostId: opts.hostId || '',
     theme: opts.theme || { name: '', c1: '', c2: '' },
     logo: opts.logo || '',
@@ -193,6 +197,67 @@ function createGame(opts) {
   return g;
 }
 
+/* ---------- carton en danger, équipes, badges, points de reprise ---------- */
+function dangerOf(g) { // numéros qui font gagner tout de suite, avec le nombre de joueurs qui les attendent
+  if (g.mode !== 'online' || g.state !== 'running' || !g.drawn.length) return [];
+  const need = PHASES[g.program[g.phaseIdx]] || 1, set = new Set(g.drawn), by = new Map();
+  for (const p of g.players.values()) {
+    if (p.waiting) continue;
+    const nums = new Set();
+    for (const c of p.cartons) {
+      const rows = c.map((r) => ({ m: r.filter((n) => !set.has(n)) })).sort((a, b) => a.m.length - b.m.length).slice(0, need);
+      if (rows.reduce((a, x) => a + x.m.length, 0) === 1) nums.add(rows.find((x) => x.m.length === 1).m[0]);
+    }
+    for (const n of nums) by.set(n, (by.get(n) || 0) + 1);
+  }
+  return [...by.entries()].map(([n, count]) => ({ n, count })).sort((a, b) => b.count - a.count || a.n - b.n).slice(0, 3);
+}
+const allResults = (g) => [...g.parties.flatMap((x) => x.results || []), ...g.results];
+function teamScores(g) {
+  if (!g.teams.on) return [];
+  const by = new Map(g.teams.names.map((n) => [n, { name: n, points: 0, wins: 0, members: 0 }]));
+  for (const p of g.players.values()) if (p.team && by.has(p.team) && !p.bot) by.get(p.team).members++;
+  for (const r of allResults(g)) {
+    const w = PHASES[r.phase] || 1;
+    for (const t of new Set(r.winners.map((x) => x.team).filter(Boolean))) { const e = by.get(t); if (e) { e.points += w; e.wins++; } }
+  }
+  return [...by.values()].sort((a, b) => b.points - a.points || b.wins - a.wins || a.name.localeCompare(b.name));
+}
+function badgesOf(g, p) {
+  if (p.bot) return [];
+  const res = allResults(g), out = [];
+  const first = res.find((r) => r.winners.length);
+  if (first && first.winners.some((w) => w.pid === p.pid)) out.push('first');
+  const wins = res.reduce((a, r) => a + (r.winners.some((w) => w.pid === p.pid) ? 1 : 0), 0);
+  if (wins > 0) out.push('win');
+  if ((p.since || 1) === 1 && g.partie >= 2) out.push('loyal');
+  if ((p.near || 0) >= 3) out.push('near');
+  return out;
+}
+function snapshot(g, label) { // point de reprise (en mémoire, pas sauvegardé) pris avant chaque changement de phase
+  const players = {};
+  for (const p of g.players.values()) players[p.pid] = { cartons: p.cartons, rand: p.rand, plan: p.plan, waiting: p.waiting, errors: p.errors || 0, near: p.near || 0 };
+  const d = JSON.parse(JSON.stringify({ state: g.state, phaseIdx: g.phaseIdx, manche: g.manche, pool: g.pool, drawn: g.drawn, seq: g.seq, winners: g.winners, results: g.results, mancheLog: g.mancheLog, luckyHit: g.luckyHit, sigs: [...g.sigs], players }));
+  g.checkpoints.push({ id: rand(3), label, at: Date.now(), d });
+  if (g.checkpoints.length > 4) g.checkpoints.shift();
+}
+function restoreCheckpoint(g, id) {
+  const i = g.checkpoints.findIndex((c) => c.id === id);
+  if (i < 0) return false;
+  const d = JSON.parse(JSON.stringify(g.checkpoints[i].d));
+  clearTimers(g);
+  Object.assign(g, { state: d.state, phaseIdx: d.phaseIdx, manche: d.manche, pool: d.pool, drawn: d.drawn, seq: g.seq + 1, winners: d.winners, results: d.results, mancheLog: d.mancheLog, luckyHit: d.luckyHit, sigs: new Set(d.sigs), endedAt: 0, paused: null });
+  for (const [pid, x] of Object.entries(d.players)) { const p = g.players.get(pid); if (p) Object.assign(p, x); }
+  g.checkpoints.length = i;
+  if (g.state === 'running') scheduleAuto(g);
+  return true;
+}
+const cleanTeams = (b) => {
+  const names = [];
+  for (const x of Array.isArray(b.names) ? b.names : []) { const n = cleanText(x, 20); if (n && !names.includes(n)) names.push(n); if (names.length >= 12) break; }
+  return { on: !!b.on && names.length >= 2, names };
+};
+
 const stripRows = (w) => { const { rows, ...r } = w; return r; };
 function publicState(g) {
   let closest = null, closestCount = 0;
@@ -204,7 +269,7 @@ function publicState(g) {
     return {
       pid: p.pid, pseudo: p.pseudo, avatar: p.avatar,
       online: p.conns > 0, waiting: p.waiting, cartons: p.cartons.length,
-      planned: p.plan.random + p.plan.custom.length, toGo, errors: p.errors,
+      planned: p.plan.random + p.plan.custom.length, toGo, errors: p.errors, bot: !!p.bot, team: p.team || '', badges: badgesOf(g, p),
     };
   });
   return {
@@ -232,6 +297,10 @@ function publicState(g) {
     paused: g.paused,
     banner: g.banner,
     closest, closestCount,
+    tombola: g.tombola, luckyHit: g.luckyHit, luckySet: !!g.lucky, reactions: g.reactions, music: g.music, musicUrl: g.musicUrl, partie: g.partie,
+    stats: g.state === 'ended' ? statsOf(g) : null,
+    danger: dangerOf(g), autoAt: g.autoTimer && !g.drawing && !g.paused ? g.autoAt : 0, autoMark: g.autoMark,
+    teams: g.teams.on ? { names: g.teams.names, scores: teamScores(g) } : null,
     now: Date.now(),
     co: !!g.coToken,
     players,
@@ -267,6 +336,8 @@ function commitDraw(g) {
   const n = g.pool.splice(crypto.randomInt(g.pool.length), 1)[0];
   g.drawn.push(n);
   g.seq++;
+  if (g.mode === 'online') for (const p of g.players.values()) if (!p.waiting && progress(g, p) === 1) p.near = (p.near || 0) + 1;
+  if (g.lucky && n === g.lucky.n && !g.luckyHit) hitLucky(g, n);
   if (g.mode === 'online') checkWinners(g);
   broadcast(g);
   scheduleAuto(g);
@@ -275,7 +346,28 @@ function scheduleAuto(g) {
   clearTimeout(g.autoTimer); g.autoTimer = null;
   if (g.autoInterval > 0 && g.state === 'running' && !g.drawing && !g.paused && g.pool.length > 0) {
     g.autoTimer = setTimeout(() => requestDraw(g), g.autoInterval * 1000);
+    g.autoAt = Date.now() + g.autoInterval * 1000;
+  } else g.autoAt = 0;
+}
+function hitLucky(g, n) {
+  const holders = [...g.players.values()].filter((p) => !p.waiting && p.cartons.some((c) => c.flat().includes(n)));
+  const w = holders.length ? holders[crypto.randomInt(holders.length)] : null;
+  g.luckyHit = { n, prize: g.lucky.prize, winner: w ? { pseudo: w.pseudo, avatar: w.avatar } : null, id: rand(4) };
+}
+function statsOf(g) {
+  const parts = [...g.parties, { results: g.results, manches: [...g.mancheLog, ...(g.drawn.length ? [{ drawn: g.drawn }] : [])] }];
+  let fastest = null, wins = 0, drawn = 0;
+  for (const pt of parts) {
+    for (const m of pt.manches) drawn += m.drawn.length;
+    for (const r of pt.results) { wins++; if (!fastest || r.atDraw < fastest.atDraw) fastest = { phase: r.phase, atDraw: r.atDraw, pseudo: r.winners[0] ? r.winners[0].pseudo : '' }; }
   }
+  let near = null;
+  for (const p of g.players.values()) if ((p.near || 0) > 0 && (!near || p.near > near.n)) near = { pseudo: p.pseudo, avatar: p.avatar, n: p.near };
+  return { players: [...g.players.values()].filter((p) => !p.bot).length, cartons: [...g.players.values()].reduce((a, p) => a + (p.bot ? 0 : p.cartons.length), 0), parties: g.partie, drawn, wins, fastest, near, sales: g.sales.reduce((a, x) => a + (x.to - x.from + 1), 0) };
+}
+function sendEvent(g, name, data) {
+  const msg = `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const c of g.clients) { try { c.res.write(msg); } catch (_) { /* fermé */ } }
 }
 function checkWinners(g) {
   const phase = g.program[g.phaseIdx];
@@ -286,7 +378,7 @@ function checkWinners(g) {
     if (p.waiting) continue;
     p.cartons.forEach((c, i) => {
       if (c.filter((row) => row.every((n) => set.has(n))).length >= need) {
-        w.push({ pid: p.pid, pseudo: p.pseudo, avatar: p.avatar, carton: i + 1, rows: c });
+        w.push({ pid: p.pid, pseudo: p.pseudo, avatar: p.avatar, team: p.team || '', carton: i + 1, rows: c });
       }
     });
   }
@@ -303,6 +395,7 @@ function newManche(g) {
   g.pool = Array.from({ length: 90 }, (_, i) => i + 1);
   g.drawn = [];
   g.seq++;
+  g.luckyHit = null;
   g.sigs.clear();
   for (const p of g.players.values()) buildCartons(g, p, false);
 }
@@ -311,6 +404,7 @@ function finishGame(g) {
 }
 function nextPhase(g) {
   if (g.state !== 'running' && g.state !== 'won') return;
+  snapshot(g, `Avant « ${g.phaseIdx >= g.program.length - 1 ? 'fin de partie' : g.program[g.phaseIdx + 1]} » · manche ${g.manche} · ${g.drawn.length} boules`);
   clearTimers(g);
   g.winners = [];
   if (g.phaseIdx >= g.program.length - 1) { finishGame(g); return; }
@@ -328,7 +422,7 @@ function meView(g, p) {
   return {
     pid: p.pid, pseudo: p.pseudo, avatar: p.avatar, cartons: p.cartons, waiting: p.waiting, manche: g.manche,
     plan: p.plan, customCount: p.plan.custom.length, editable: editable(g, p),
-    maxCartons: g.maxCartons, allowCustom: g.allowCustom, pin: p.pin || '',
+    maxCartons: g.maxCartons, allowCustom: g.allowCustom, pin: p.pin || '', team: p.team || '',
   };
 }
 function authPlayer(g, pid, token) {
@@ -376,7 +470,7 @@ function newSession(a) {
   return token;
 }
 const accountView = (a, token) => ({ name: a.name, theme: a.theme, logo: a.logo || '', token });
-const CO_ACTIONS = new Set(['start', 'draw', 'undo', 'next', 'announce', 'pause', 'resume', 'banner', 'verify']);
+const CO_ACTIONS = new Set(['sale', 'unsale', 'tombola', 'tombola_clear', 'start', 'draw', 'undo', 'next', 'announce', 'pause', 'resume', 'banner', 'verify']);
 function hostRole(g, req) {
   const t = String(req.headers['x-host-token'] || '');
   if (!t) return null;
@@ -390,14 +484,16 @@ function recapOf(g) {
   return {
     code: g.code, mode: g.mode, state: g.state, createdAt: g.createdAt, endedAt: g.endedAt,
     serie: g.serie, program: g.program, prizes: g.prizes,
-    players: [...g.players.values()].map((p) => ({ pseudo: p.pseudo, avatar: p.avatar, cartons: p.cartons.length })),
-    results: g.results, manches,
+    players: [...g.players.values()].filter((p) => !p.bot).map((p) => ({ pseudo: p.pseudo, avatar: p.avatar, cartons: p.cartons.length, team: p.team || '', badges: badgesOf(g, p) })),
+    teams: teamScores(g),
+    results: g.results, manches, partie: g.partie, parties: g.parties,
+    sales: g.sales, tombolaLog: g.tombolaLog, stats: statsOf(g),
   };
 }
 
 /* ---------- sauvegarde (fichier local ou Upstash Redis) ---------- */
 const KEEP = ['code', 'hostToken', 'mode', 'program', 'maxCartons', 'allowCustom', 'checkMarks', 'suspense', 'autoInterval',
-  'hostId', 'theme', 'logo', 'logoV', 'prizes', 'serie', 'coToken', 'voiceStyle', 'sound', 'paused', 'banner', 'mancheLog', 'createdAt', 'endedAt',
+  'hostId', 'theme', 'logo', 'logoV', 'tombola', 'tombolaLog', 'lucky', 'luckyHit', 'reactions', 'music', 'musicUrl', 'sales', 'parties', 'partie', 'teams', 'autoMark', 'prizes', 'serie', 'coToken', 'voiceStyle', 'sound', 'paused', 'banner', 'mancheLog', 'createdAt', 'endedAt',
   'state', 'phaseIdx', 'manche', 'pool', 'drawn', 'seq', 'winners', 'results', 'lastActivity'];
 function serializeAll() {
   const list = [];
@@ -413,35 +509,49 @@ function serializeAll() {
 function reviveGame(o) {
   const g = { ...o, drawing: false, players: new Map(), sigs: new Set(o.sigs || []), clients: new Set(),
     timer: null, autoTimer: null, presenceTimer: null };
-  for (const p of o.players || []) g.players.set(p.pid, { ...p, conns: 0 });
+  for (const p of o.players || []) g.players.set(p.pid, { ...p, conns: p.bot ? 1 : 0 });
   for (const d of ['prizes', 'mancheLog', 'results', 'winners', 'drawn', 'pool']) if (!Array.isArray(g[d])) g[d] = [];
+  for (const d of ['tombolaLog', 'sales', 'parties']) if (!Array.isArray(g[d])) g[d] = [];
+  g.reactions = g.reactions !== false; g.music = g.music || 'off'; g.musicUrl = g.musicUrl || ''; g.partie = g.partie || 1; g.lucky = g.lucky || null; g.luckyHit = g.luckyHit || null; g.tombola = g.tombola || null;
   g.serie = g.serie || 'LOTO'; g.voiceStyle = g.voiceStyle || 'vivant'; g.sound = g.sound !== false;
+  g.teams = g.teams && Array.isArray(g.teams.names) ? { on: !!g.teams.on, names: g.teams.names } : { on: false, names: [] };
+  g.autoMark = ['player', 'on', 'off'].includes(g.autoMark) ? g.autoMark : 'player'; g.checkpoints = []; g.autoAt = 0;
   g.banner = g.banner || ''; g.coToken = g.coToken || ''; g.paused = g.paused || null;
   g.theme = g.theme || { name: '', c1: '', c2: '' }; g.logo = g.logo || ''; g.logoV = g.logoV || 0;
   g.createdAt = g.createdAt || Date.now(); g.endedAt = g.endedAt || 0; g.hostId = g.hostId || '';
   g.lastActivity = Date.now();
   return g;
 }
+const saveInfo = { storage: UP_URL && UP_TOKEN ? 'upstash' : 'file', ok: null, at: 0, bytes: 0, error: '', verified: false };
 let saveTimer = null, saving = false, saveAgain = false;
 function scheduleSave() {
   if (saveTimer) return;
   saveTimer = setTimeout(() => { saveTimer = null; flushSave(); }, 1500);
   saveTimer.unref();
 }
-async function flushSave() {
+async function flushSave(verify) {
   if (saving) { saveAgain = true; return; }
   saving = true;
   try {
     const json = serializeAll();
+    saveInfo.bytes = json.length; saveInfo.verified = false;
     if (UP_URL && UP_TOKEN) {
       const r = await fetch(UP_URL, { method: 'POST', headers: { Authorization: `Bearer ${UP_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify(['SET', 'loto:games', json]) });
-      if (!r.ok) console.error('Sauvegarde Upstash refusée', r.status);
+      if (!r.ok) throw new Error('Upstash a refusé la sauvegarde (code ' + r.status + ')');
+      if (verify) {
+        const back = await fetch(UP_URL, { method: 'POST', headers: { Authorization: `Bearer ${UP_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify(['GET', 'loto:games']) });
+        const val = (await back.json()).result;
+        if (!val || val.length !== json.length) throw new Error('Relecture Upstash différente de ce qui a été écrit');
+        saveInfo.verified = true;
+      }
     } else {
       const tmp = DATA_FILE + '.tmp';
       await fs.promises.writeFile(tmp, json);
       await fs.promises.rename(tmp, DATA_FILE);
+      if (verify) saveInfo.verified = fs.statSync(DATA_FILE).size === json.length || fs.readFileSync(DATA_FILE, 'utf8').length === json.length;
     }
-  } catch (e) { console.error('Sauvegarde impossible:', e.message); }
+    saveInfo.ok = true; saveInfo.error = ''; saveInfo.at = Date.now();
+  } catch (e) { saveInfo.ok = false; saveInfo.error = e.message; saveInfo.at = Date.now(); console.error('Sauvegarde impossible:', e.message); }
   saving = false;
   if (saveAgain) { saveAgain = false; scheduleSave(); }
 }
@@ -547,6 +657,16 @@ async function handleApi(req, res, url) {
     if (!hg || hg.hostId !== hid) return send(res, 404, { error: 'not_found' });
     return send(res, 200, recapOf(hg));
   }
+  if (seg[1] === 'dashboard') {
+    const hid = ownerId(req);
+    if (hid.length < 8) return send(res, 403, { error: 'forbidden' });
+    const list = [...games.values()].filter((g) => g.hostId === hid).sort((a, b) => a.createdAt - b.createdAt).map((g) => {
+      const st = statsOf(g);
+      return { code: g.code, mode: g.mode, createdAt: g.createdAt, state: g.state, players: st.players, cartons: st.cartons, drawn: st.drawn, wins: st.wins, parties: st.parties, sales: st.sales };
+    }).filter((x) => x.players > 0 || x.drawn > 0 || x.sales > 0);
+    const tot = list.reduce((a, x) => ({ soirees: a.soirees + 1, joueurs: a.joueurs + x.players, cartons: a.cartons + x.cartons, boules: a.boules + x.drawn, gagnants: a.gagnants + x.wins, cartonsVendus: a.cartonsVendus + x.sales }), { soirees: 0, joueurs: 0, cartons: 0, boules: 0, gagnants: 0, cartonsVendus: 0 });
+    return send(res, 200, { games: list, totals: tot });
+  }
   if (seg[1] !== 'games') return send(res, 404, { error: 'not_found' });
 
   // Création
@@ -581,7 +701,7 @@ async function handleApi(req, res, url) {
   g.lastActivity = Date.now();
   const sub = seg[3];
 
-  if (!sub && req.method === 'GET') return send(res, 200, { code: g.code, mode: g.mode, state: g.state, theme: { ...g.theme, logo: g.logo ? g.logoV : 0 } });
+  if (!sub && req.method === 'GET') return send(res, 200, { code: g.code, mode: g.mode, state: g.state, theme: { ...g.theme, logo: g.logo ? g.logoV : 0 }, teams: g.teams.on ? g.teams.names : null });
   if (sub === 'events' && req.method === 'GET') return openSSE(req, res, g, url);
   if (sub === 'logo' && req.method === 'GET') {
     const m = g.logo && /^data:(image\/[a-z]+);base64,(.*)$/.exec(g.logo);
@@ -608,7 +728,10 @@ async function handleApi(req, res, url) {
     const low = pseudo.toLowerCase();
     if ([...g.players.values()].some((p) => p.pseudo.toLowerCase() === low)) return send(res, 409, { error: 'pseudo_taken', canRecover: true });
     const avatar = AVATARS.includes(b.avatar) ? b.avatar : AVATARS[crypto.randomInt(AVATARS.length)];
+    const team = g.teams.on && g.teams.names.includes(String(b.team || '')) ? String(b.team) : '';
+    if (g.teams.on && !team) return send(res, 400, { error: 'team_required' });
     const p = {
+      team, since: g.partie,
       pid: rand(6), token: rand(16), pseudo, avatar, conns: 0, cartons: [], rand: [], waiting: false, errors: 0,
       pin: String(crypto.randomInt(10000)).padStart(4, '0'), fails: 0, lockUntil: 0,
       plan: { random: Math.min(3, g.maxCartons), custom: [] }, // par défaut : 3 cartons au sort, modifiable ensuite
@@ -617,6 +740,15 @@ async function handleApi(req, res, url) {
     g.players.set(p.pid, p);
     broadcast(g);
     return send(res, 201, { ...meView(g, p), token: p.token });
+  }
+
+  if (sub === 'team' && req.method === 'POST') {
+    const b = await readBody(req);
+    const p = authPlayer(g, b.pid, b.token);
+    if (!p) return send(res, 404, { error: 'unknown_player' });
+    if (!g.teams.on || !g.teams.names.includes(String(b.team || ''))) return send(res, 400, { error: 'bad_team' });
+    p.team = String(b.team); broadcast(g);
+    return send(res, 200, { ok: true, team: p.team });
   }
 
   // Retour d'un joueur (autre téléphone, page fermée) : pseudo + code à 4 chiffres reçu à l'inscription
@@ -661,6 +793,18 @@ async function handleApi(req, res, url) {
   }
 
   // Contrôle des cochages : le joueur a tapé un numéro qui n'est pas (encore) sorti
+  if (sub === 'react' && req.method === 'POST') {
+    const b = await readBody(req);
+    const p = authPlayer(g, b.pid, b.token);
+    if (!p) return send(res, 403, { error: 'forbidden' });
+    if (!g.reactions) return send(res, 403, { error: 'off' });
+    if (!['👏', '😱', '🎉', '❤️', '😂', '🍀'].includes(b.e)) return send(res, 400, { error: 'bad_emoji' });
+    const now = Date.now();
+    if (now - (p.lastReact || 0) < 1200) return send(res, 429, { error: 'slow' });
+    p.lastReact = now;
+    sendEvent(g, 'react', { e: b.e, avatar: p.avatar });
+    return send(res, 200, { ok: true });
+  }
   if (sub === 'mark' && req.method === 'POST') {
     const b = await readBody(req);
     const p = authPlayer(g, b.pid, b.token);
@@ -675,7 +819,8 @@ async function handleApi(req, res, url) {
   if (sub === 'host' && req.method === 'GET') {
     const role = hostRole(g, req);
     if (!role) return send(res, 403, { error: 'forbidden' });
-    if (seg[4] === 'role') return send(res, 200, { role, coToken: role === 'host' ? g.coToken : undefined });
+    if (seg[4] === 'role') return send(res, 200, { role, coToken: role === 'host' ? g.coToken : undefined, lucky: g.lucky, save: role === 'host' ? saveInfo : undefined, checkpoints: g.checkpoints.map((c) => ({ id: c.id, label: c.label, at: c.at })), teams: g.teams });
+    if (seg[4] === 'sales') return send(res, 200, { sales: g.sales });
     if (seg[4] === 'recap') return send(res, 200, recapOf(g));
     if (seg[4] === 'cartons') {
       // L'animateur consulte les cartons d'un joueur (transparence : pas de triche possible)
@@ -701,7 +846,8 @@ async function handleApi(req, res, url) {
         break;
       case 'undo':
         if (g.state === 'running' && !g.drawing && g.drawn.length) {
-          g.pool.push(g.drawn.pop()); g.seq++;
+          const back = g.drawn.pop(); g.pool.push(back); g.seq++;
+          if (g.luckyHit && g.luckyHit.n === back) g.luckyHit = null;
         }
         break;
       case 'next':
@@ -738,6 +884,99 @@ async function handleApi(req, res, url) {
         if (b.logo !== undefined) { const l = cleanLogo(b.logo); if (l === undefined) return send(res, 400, { error: 'bad_logo' }); g.logo = l; g.logoV = l ? Date.now() : 0; }
         break;
       }
+      case 'bots': { // joueurs fictifs pour répéter seul
+        if (g.mode !== 'online') return send(res, 400, { error: 'not_online' });
+        const names = ['Léa', 'Hugo', 'Jade', 'Louis', 'Manon', 'Nathan', 'Camille', 'Théo', 'Inès', 'Lucas', 'Zoé', 'Enzo', 'Clara', 'Tom', 'Emma', 'Noé', 'Alice', 'Paul', 'Rose', 'Jules', 'Anna', 'Max', 'Eva', 'Léo', 'Mia', 'Adam', 'Lina', 'Ethan', 'Sarah', 'Maël'];
+        const k = Math.min(30, Math.max(1, Math.round(Number(b.count) || 8)));
+        let added = 0;
+        for (const nm of names.sort(() => Math.random() - 0.5)) {
+          if (added >= k || g.players.size >= MAX_PLAYERS) break;
+          const pseudo = nm + ' (test)';
+          if ([...g.players.values()].some((x) => x.pseudo === pseudo)) continue;
+          const p = { pid: rand(6), token: rand(16), pseudo, avatar: AVATARS[crypto.randomInt(AVATARS.length)], conns: 1, bot: true, cartons: [], rand: [], waiting: false, errors: 0,
+            pin: String(crypto.randomInt(10000)).padStart(4, '0'), fails: 0, lockUntil: 0, plan: { random: Math.min(3, g.maxCartons), custom: [] } };
+          if (g.drawn.length === 0) buildCartons(g, p, false); else p.waiting = true;
+          g.players.set(p.pid, p); added++;
+        }
+        out.added = added;
+        break;
+      }
+      case 'clearbots':
+        for (const p of [...g.players.values()]) if (p.bot) g.players.delete(p.pid);
+        break;
+      case 'savetest':
+        for (let i = 0; i < 50 && saving; i++) await new Promise((r) => setTimeout(r, 100));
+        await flushSave(true);
+        out.save = saveInfo;
+        return send(res, 200, out);
+      case 'tombola': {
+        const prize = cleanText(b.prize, 60);
+        const id = rand(4);
+        if (b.kind === 'carton') {
+          const from = Math.round(Number(b.from) || 1), to = Math.round(Number(b.to) || 100);
+          if (from < 1 || to > 99999 || from > to) return send(res, 400, { error: 'bad_range' });
+          const num = from + crypto.randomInt(to - from + 1);
+          const sale = g.sales.find((x) => num >= x.from && num <= x.to);
+          g.tombola = { id, kind: 'carton', num, ref: `${g.serie}-${String(num).padStart(4, '0')}`, buyer: sale ? sale.buyer : '', prize, at: Date.now() };
+        } else {
+          let pool = [...g.players.values()].filter((p) => p.conns > 0);
+          if (!pool.length) pool = [...g.players.values()];
+          if (!pool.length) return send(res, 400, { error: 'no_candidates' });
+          const p = pool[crypto.randomInt(pool.length)];
+          g.tombola = { id, kind: 'player', pseudo: p.pseudo, avatar: p.avatar, names: pool.slice(0, 40).map((x) => x.pseudo), prize, at: Date.now() };
+        }
+        g.tombolaLog.push(g.tombola); if (g.tombolaLog.length > 100) g.tombolaLog.shift();
+        out.tombola = g.tombola;
+        break;
+      }
+      case 'tombola_clear':
+        g.tombola = null;
+        break;
+      case 'lucky': { // boule chance : numéro secret tant qu'il n'est pas sorti
+        if (b.clear) { g.lucky = null; g.luckyHit = null; break; }
+        let n = Math.round(Number(b.n));
+        if (!(n >= 1 && n <= 90)) { const left = g.pool; if (!left.length) return send(res, 400, { error: 'bad_number' }); n = left[crypto.randomInt(left.length)]; }
+        g.lucky = { n, prize: cleanText(b.prize, 60) }; g.luckyHit = null;
+        out.lucky = g.lucky;
+        break;
+      }
+      case 'rematch': { // nouvelle partie avec les mêmes joueurs
+        clearTimers(g);
+        const man = [...g.mancheLog]; if (g.drawn.length) man.push({ manche: g.manche, drawn: [...g.drawn] });
+        g.parties.push({ n: g.partie, program: g.program, prizes: g.prizes, results: g.results, manches: man });
+        if (g.parties.length > 20) g.parties.shift();
+        g.partie++;
+        if (Array.isArray(b.program)) { const pr = b.program.filter((x) => PHASES[x]).slice(0, 12); if (pr.length) g.program = pr; }
+        g.prizes = cleanPrizes(b.prizes !== undefined ? b.prizes : g.prizes, g.program.length);
+        g.results = []; g.mancheLog = []; g.manche = 1; g.phaseIdx = 0; g.winners = []; g.paused = null; g.endedAt = 0;
+        g.pool = Array.from({ length: 90 }, (_, i) => i + 1); g.drawn = []; g.seq++; g.drawing = false;
+        g.sigs.clear(); g.tombola = null; g.luckyHit = null; g.lucky = null; g.state = 'lobby';
+        for (const p of g.players.values()) { p.errors = 0; p.near = 0; buildCartons(g, p, false); }
+        break;
+      }
+      case 'sale': {
+        const buyer = cleanText(b.buyer, 40), from = Math.round(Number(b.from)), to = Math.round(Number(b.to || b.from));
+        if (!buyer) return send(res, 400, { error: 'buyer_required' });
+        if (!(from >= 1 && to >= from && to <= 99999)) return send(res, 400, { error: 'bad_range' });
+        if (g.sales.length >= 300) return send(res, 400, { error: 'too_many' });
+        const clash = g.sales.find((x) => from <= x.to && to >= x.from);
+        if (clash) return send(res, 409, { error: 'overlap', with: clash.buyer, from: clash.from, to: clash.to });
+        g.sales.push({ id: rand(4), buyer, from, to, at: Date.now() });
+        break;
+      }
+      case 'unsale':
+        g.sales = g.sales.filter((x) => x.id !== String(b.id || ''));
+        break;
+      case 'restore':
+        if (role !== 'host') return send(res, 403, { error: 'co_forbidden' });
+        if (!restoreCheckpoint(g, String(b.id || ''))) return send(res, 404, { error: 'no_checkpoint' });
+        out.checkpoints = g.checkpoints.map((c) => ({ id: c.id, label: c.label, at: c.at }));
+        break;
+      case 'setteam': {
+        const p = g.players.get(String(b.pid || ''));
+        if (p && g.teams.on && g.teams.names.includes(String(b.team || ''))) p.team = String(b.team);
+        break;
+      }
       case 'cohost':
         g.coToken = rand(12); out.coToken = g.coToken;
         break;
@@ -755,10 +994,19 @@ async function handleApi(req, res, url) {
         if (b.prizes !== undefined) g.prizes = cleanPrizes(b.prizes, g.program.length);
         if (b.voiceStyle !== undefined && ['vivant', 'sobre'].includes(b.voiceStyle)) g.voiceStyle = b.voiceStyle;
         if (b.sound !== undefined) g.sound = !!b.sound;
+        if (b.reactions !== undefined) g.reactions = !!b.reactions;
+        if (b.music !== undefined && ['off', 'synth', 'url'].includes(b.music)) g.music = b.music;
+        if (b.musicUrl !== undefined) g.musicUrl = /^https?:\/\/\S{3,300}$/.test(String(b.musicUrl)) ? String(b.musicUrl) : '';
         if (b.serie !== undefined) g.serie = cleanSerie(b.serie);
+        if (b.autoMark !== undefined && ['player', 'on', 'off'].includes(b.autoMark)) g.autoMark = b.autoMark;
+        if (b.teams !== undefined) {
+          g.teams = cleanTeams(b.teams);
+          for (const p of g.players.values()) if (!g.teams.on || !g.teams.names.includes(p.team)) p.team = '';
+        }
         scheduleAuto(g);
         break;
       case 'end':
+        if (g.state === 'running' || g.state === 'won') snapshot(g, `Avant fin de partie · manche ${g.manche} · ${g.drawn.length} boules`);
         finishGame(g);
         break;
       default:
@@ -877,6 +1125,7 @@ const FILES = {
   </div>
   <script src="/js/common.js"></script>
   <script>
+    Loto.I18n.init(); Loto.A11y.apply();
     { const b = Loto.installButton(); if (b) document.getElementById('installIdx').append(b); }
     document.getElementById('joinForm').addEventListener('submit', (e) => {
       e.preventDefault();
@@ -932,7 +1181,7 @@ const FILES = {
       <div class="field"><label for="suspense">Suspense (secondes)</label>
         <select id="suspense"><option value="0">Aucun</option><option value="1">1 s</option><option value="2" selected>2 s</option><option value="3">3 s</option><option value="4">4 s</option></select></div>
       <div class="field"><label for="auto">Tirage automatique</label>
-        <select id="auto"><option value="0" selected>Non (clic à chaque boule)</option><option value="5">Toutes les 5 s</option><option value="8">Toutes les 8 s</option><option value="10">Toutes les 10 s</option><option value="15">Toutes les 15 s</option></select></div>
+        <select id="auto"><option value="0" selected>Non (clic à chaque boule)</option><option value="3">Toutes les 3 s</option><option value="5">Toutes les 5 s</option><option value="8">Toutes les 8 s</option><option value="10">Toutes les 10 s</option><option value="15">Toutes les 15 s</option><option value="20">Toutes les 20 s</option><option value="30">Toutes les 30 s</option></select></div>
     </div>
     <label id="customField" style="display:flex;gap:10px;align-items:center;margin-bottom:14px;font-weight:600"><input type="checkbox" id="allowCustom" checked style="width:22px;height:22px;accent-color:var(--gold)"> Les joueurs peuvent aussi choisir eux-mêmes les numéros de leurs cartons</label>
     <label id="checkField" style="display:flex;gap:10px;align-items:center;margin-bottom:14px;font-weight:600"><input type="checkbox" id="checkMarks" checked style="width:22px;height:22px;accent-color:var(--gold)"> Contrôler les cochages : message « non tiré » si un joueur coche un numéro pas encore sorti, avertissement toutes les 3 erreurs</label>
@@ -941,6 +1190,7 @@ const FILES = {
     <div class="row" style="margin-bottom:10px">
       <button class="btn ghost" id="themeSetupBtn" type="button" style="margin:0">🎨 Thème : couleurs, logo</button>
       <button class="btn ghost" id="histBtn" type="button" style="margin:0">📜 Mes parties précédentes</button>
+      <button class="btn ghost" id="dashBtn" type="button" style="margin:0">📊 Tableau de bord</button>
     </div>
     <button class="btn big" id="createBtn">🚀 CRÉER LA PARTIE</button>
     <p id="setupErr" style="color:#ff8a80;font-weight:700;text-align:center"></p>
@@ -964,6 +1214,7 @@ const FILES = {
     <button class="btn ghost" id="undoBtn">↩ Annuler dernier tirage</button>
     <button class="btn blue" id="verifyBtn">🔎 Vérifier un carton</button>
     <button class="btn ghost" id="toolsBtn">🧰 Outils : pause, messages, lots…</button>
+    <div class="tiny" style="text-align:center">⌨️ Espace tirer · A tirage auto · P pause · U annuler · V vérifier · O outils</div>
     <div class="spacer"></div>
     <a class="btn blue" id="screenLink" href="#" target="_blank" rel="noopener">📺 Ouvrir l'écran projeté</a>
     <a class="btn ghost" id="papLink" href="/cartons.html" target="_blank" rel="noopener">🖨 Cartons papier (PDF)</a>
@@ -988,7 +1239,7 @@ const FILES = {
       <div class="last-balls" id="last3"></div>
     </div>
     <div class="field" style="margin-bottom:8px"><label for="autoSel">Tirage auto</label>
-      <select id="autoSel"><option value="0">Désactivé</option><option value="5">5 s</option><option value="8">8 s</option><option value="10">10 s</option><option value="15">15 s</option></select></div>
+      <select id="autoSel"><option value="0">Désactivé</option><option value="3">3 s</option><option value="5">5 s</option><option value="8">8 s</option><option value="10">10 s</option><option value="15">15 s</option><option value="20">20 s</option><option value="30">30 s</option></select><div class="tiny" id="autoCount" style="margin-top:4px"></div></div>
     <button class="btn ghost" id="voiceBtn">🔇 Voix : désactivée</button>
 
     <div style="text-align:center;margin:6px 0">
@@ -1044,6 +1295,7 @@ const FILES = {
       <section class="s-left">
         <div id="cage" class="lottery-cage"><div id="ball" class="cage-ball">--</div></div>
         <div class="last-balls" id="lastBalls"></div>
+        <div class="auto-timer hidden" id="autoTimer"></div>
         <div class="hype hidden" id="hype"></div>
       </section>
       <section class="board-wrap"><div class="grid" id="board"></div></section>
@@ -1056,13 +1308,19 @@ const FILES = {
         </div>
         <div class="tiny" id="playersTitle"></div>
         <div class="avatar-wall" id="players"></div>
+        <div class="team-board hidden" id="teamBoard"></div>
       </aside>
     </main>
   </div>
 
   <div id="overlay" class="overlay hidden"></div>
   <div id="ribbon" class="ribbon hidden"></div>
+  <div id="reacts" class="reacts"></div>
+  <div id="tombolaBox" class="special hidden"></div>
+  <div id="luckyBox" class="special hidden"></div>
+  <div id="connBadge" class="conn-badge hidden">📡 Reconnexion…</div>
   <button class="fab" id="soundBtn" title="Couper / remettre les sons" style="right:76px">🎵</button>
+  <button class="fab" id="a11yBtn" title="Affichage malvoyants : gros caractères et voix qui répète le dernier numéro" style="right:138px">👁</button>
   <button class="fab" id="voiceBtn" title="Activer / couper la voix">🔇</button>
 
   <script src="/js/common.js"></script>
@@ -1104,6 +1362,7 @@ const FILES = {
     <div class="card">
       <div class="field"><label for="pseudo">Ton pseudo</label><input type="text" id="pseudo" maxlength="16" placeholder="Ex : Marie" autocomplete="nickname"></div>
       <div class="field"><span class="label">Ton avatar</span><div class="avatar-grid" id="avatars"></div></div>
+      <div class="field hidden" id="teamField"><label for="teamSel">Ta table / équipe</label><select id="teamSel"></select></div>
       <button class="btn big" id="joinBtn">🎟️ REJOINDRE LA PARTIE</button>
       <p id="joinErr" style="color:#ff8a80;font-weight:700;text-align:center"></p>
     </div>
@@ -1151,7 +1410,7 @@ const FILES = {
   <!-- Jeu (joueur en ligne) -->
   <div id="gameView" class="hidden">
     <div class="p-top">
-      <div class="me"><span class="av" id="meAv"></span><span id="mePseudo" style="overflow:hidden;text-overflow:ellipsis"></span><span class="dot" id="connDot"></span></div>
+      <div class="me"><span class="av" id="meAv"></span><span id="mePseudo" style="overflow:hidden;text-overflow:ellipsis"></span><span id="meBadges" class="badges"></span><span class="dot" id="connDot"></span></div>
       <div class="phase" id="phase"></div>
     </div>
     <div id="msgBar" class="p-msg hidden"></div>
@@ -1161,7 +1420,8 @@ const FILES = {
       <div style="flex:none"><div class="tiny">Tirages</div><div class="display" style="color:var(--gold);font-size:1.5rem"><span id="count">0</span>/90</div></div>
       <div class="hist" id="hist"></div>
     </div>
-    <div class="tabs"><div class="tab sel" data-tab="cartons">🎟️ Mes cartons</div><div class="tab" data-tab="board">🔢 Tableau</div></div>
+    <div id="reactRow" class="react-row hidden"></div>
+    <div class="tabs"><div class="tab sel" data-tab="cartons">🎟️ Mes cartons</div><div class="tab" data-tab="board">🔢 Tableau</div><div class="tab hidden" id="teamTab" data-tab="teams">🏅 Tables</div></div>
     <div class="p-body">
       <div id="p-cartons-view">
         <div id="waiting" class="waiting hidden">⏳ La partie est déjà commencée.<br>Tu recevras tes cartons à la prochaine manche !</div>
@@ -1169,17 +1429,21 @@ const FILES = {
         <div id="cartons"></div>
         <button class="btn ghost hidden" id="editBtn" style="margin-top:10px">✏️ Modifier mes cartons</button>
         <div class="tiny" id="cartonCount" style="text-align:center;margin-bottom:8px"></div>
+        <div class="my-prizes hidden" id="myPrizes"></div>
         <div class="p-opts" style="margin-top:10px">
           <label><input type="checkbox" id="optHint" checked> Surligner les numéros sortis</label>
           <label><input type="checkbox" id="optAuto"> Cocher automatiquement</label>
           <label><input type="checkbox" id="optCompact"> Affichage compact (2 cartons par ligne)</label>
           <label id="optVoiceRow"><input type="checkbox" id="optVoice"> Annoncer les numéros à voix haute</label>
+          <label><input type="checkbox" id="optA11y"> 👁 Affichage malvoyants (gros caractères + voix)</label>
         </div>
+        <div class="p-opts"><label>🌐 <span class="langSlot"></span></label></div>
         <div class="pinbox" style="margin-top:10px">🔑 Code de reprise : <b id="pinVal2"></b></div>
         <div id="installBox" style="margin-top:10px"></div>
         <p style="text-align:center;color:var(--text2);margin-top:10px;font-size:.9rem">Touche un numéro pour le cocher. Les gagnants sont détectés automatiquement par le serveur 🏆</p>
       </div>
       <div id="p-board-view" class="hidden"><div class="grid" id="board"></div></div>
+      <div id="p-teams-view" class="hidden"><div class="card" id="teamBox" style="padding:14px"></div></div>
     </div>
   </div>
 
@@ -1196,7 +1460,8 @@ const FILES = {
     <div class="p-body">
       <div class="grid" id="specBoard"></div>
       <p style="text-align:center;color:var(--text2);margin-top:12px">Coche tes cartons papier en suivant les numéros ici ou sur l'écran 👀</p>
-      <div class="p-opts" style="margin-top:10px"><label><input type="checkbox" id="specVoice"> Annoncer les numéros à voix haute</label></div>
+      <div class="p-opts" style="margin-top:10px"><label><input type="checkbox" id="specVoice"> Annoncer les numéros à voix haute</label><label><input type="checkbox" id="specA11y"> 👁 Affichage malvoyants (gros caractères + voix)</label></div>
+      <div class="p-opts"><label>🌐 <span class="langSlot"></span></label></div>
       <div id="installSpec" style="margin-top:10px"></div>
     </div>
   </div>
@@ -2022,6 +2287,71 @@ details.recover summary { cursor: pointer; font-family: 'Black Ops One', cursive
   .print-area .res { border-color: #888 !important; }
   .no-print { display: none !important; }
 }
+
+/* ---------- réactions, tombola, boule chance, connexion ---------- */
+.reacts { position: fixed; inset: 0; pointer-events: none; overflow: hidden; z-index: 65; }
+.float-emoji { position: absolute; bottom: -60px; font-size: clamp(2rem, 6vh, 4rem); animation: floatUp 4s ease-in forwards; }
+@keyframes floatUp { 0% { transform: translateY(0) scale(.6); opacity: 0; } 10% { opacity: 1; } 100% { transform: translateY(-105vh) scale(1.2) rotate(15deg); opacity: .9; } }
+.special { position: fixed; inset: 0; z-index: 80; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; background: radial-gradient(circle, rgba(0,0,0,.78), rgba(0,0,0,.94)); text-align: center; padding: 20px; }
+.special.hidden { display: none; }
+.special h1 { font-size: clamp(2.2rem, 7vw, 5rem); color: var(--gold); }
+.special .big-name { font-family: 'Black Ops One', cursive; font-size: clamp(2.4rem, 8vw, 6rem); color: var(--text); min-height: 1.2em; }
+.special .big-av { font-size: clamp(5rem, 22vh, 12rem); animation: bounceAv 1.1s ease-in-out infinite; }
+.special .lucky-ball { width: clamp(150px, 30vh, 280px); aspect-ratio: 1; border-radius: 50%; background: radial-gradient(circle at 35% 30%, #fff8e1, var(--gold)); color: #2c1e0f; display: flex; align-items: center; justify-content: center; font-family: 'Orbitron', sans-serif; font-weight: 900; font-size: clamp(4rem, 14vh, 8rem); box-shadow: 0 0 60px var(--gold); animation: pop .7s cubic-bezier(.2,1.6,.4,1) both; }
+.conn-badge { position: fixed; top: 8px; left: 50%; transform: translateX(-50%); z-index: 95; background: #8b0000; color: #fff; padding: 6px 16px; border-radius: 99px; font-weight: 700; }
+.conn-badge.hidden { display: none; }
+.facts { margin-top: 10px; display: grid; gap: 6px; font-size: clamp(1rem, 2.2vw, 1.6rem); }
+.react-row { display: flex; justify-content: center; gap: 8px; padding: 6px 8px; }
+.react-row.hidden { display: none; }
+.react-btn { font-size: 1.6rem; width: 52px; height: 52px; border-radius: 50%; border: 2px solid var(--gold-d); background: var(--panel); cursor: pointer; }
+.react-btn:active { transform: scale(1.25); }
+details.tools-sec > summary { cursor: pointer; font-family: 'Black Ops One', cursive; color: var(--gold); font-size: 1.1rem; padding: 10px 0; }
+.vk-grid { display: grid; grid-template-columns: repeat(10, 1fr); gap: 4px; margin: 8px 0; }
+.vk { padding: 8px 0; border-radius: 8px; border: 2px solid var(--gold-d); background: var(--panel); color: var(--text); font-weight: 700; cursor: pointer; }
+.vk.on { background: var(--gold); color: #2c1e0f; }
+.sale-row { display: flex; gap: 8px; align-items: center; padding: 6px 8px; background: rgba(0,0,0,.25); border-radius: 8px; margin-bottom: 4px; }
+.sale-row .btn { width: auto; margin: 0 0 0 auto; }
+.checklist { padding-left: 20px; line-height: 1.6; }
+.save-ok { color: #81c784; font-weight: 700; } .save-ko { color: #ff8a80; font-weight: 700; }
+
+/* ---------- langues, malvoyants, tables, badges, tableau de bord ---------- */
+.lang-sel { position: fixed; top: 6px; right: 6px; z-index: 90; width: auto; max-width: 140px; padding: 4px 6px; font-size: .8rem; border-radius: 10px; opacity: .8; background: var(--bg2); color: var(--text); border: 2px solid var(--gold-d); }
+.p-top .badges { font-size: 1.05rem; letter-spacing: 1px; white-space: nowrap; }
+.my-prizes { text-align: center; margin: 0 0 10px; padding: 8px 10px; border: 2px dashed var(--gold-d); border-radius: 12px; background: rgba(0,0,0,.25); color: var(--gold); font-weight: 700; }
+.team-row { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 10px; background: rgba(0,0,0,.22); margin-bottom: 5px; }
+.team-row.me { outline: 2px solid var(--gold); }
+.team-row .rk { font-family: 'Black Ops One', cursive; color: var(--gold); width: 1.4em; text-align: center; }
+.team-row b { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.team-row .pts { font-family: 'Orbitron', sans-serif; color: var(--gold); font-weight: 700; }
+.team-board { margin-top: 10px; padding: 8px; border: 2px solid var(--gold-d); border-radius: 14px; background: rgba(0,0,0,.28); }
+.team-board .team-row { font-size: clamp(.85rem, 1.3vw, 1.15rem); }
+.auto-timer { text-align: center; font-family: 'Orbitron', sans-serif; color: var(--text2); font-size: clamp(.9rem, 1.4vw, 1.2rem); margin: 6px 0; }
+.dash-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; }
+.dash-tile { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 10px 6px; border: 2px solid var(--gold-d); border-radius: 12px; background: rgba(0,0,0,.25); }
+.dash-tile b { font-size: 1.7rem; color: var(--gold); }
+.dash-bars { display: flex; align-items: flex-end; gap: 6px; min-height: 140px; padding: 6px; border-bottom: 2px solid var(--gold-d); overflow-x: auto; }
+.dash-col { display: flex; flex-direction: column; align-items: center; gap: 3px; min-width: 34px; }
+.dash-col .bar { width: 24px; background: linear-gradient(var(--gold), var(--gold-d)); border-radius: 6px 6px 0 0; }
+.dash-col .v { font-weight: 700; font-size: .85rem; }
+.dash-col .d { font-size: .7rem; color: var(--text2); }
+
+/* mode malvoyants : gros caractères, contraste fort */
+body.a11y { --bg: #000; --bg2: #111; --panel: #0b0b0b; --text: #fff; --text2: #ffe9a8; --gold: #ffd600; --gold-d: #ffd600; font-size: 1.25rem; background-image: none; }
+body.a11y .c-num { font-size: 1.5rem; border-width: 3px; }
+body.a11y .c-num.marked { background: #ffd600; color: #000; }
+body.a11y .c-num.hint { outline: 4px solid #00e5ff; }
+body.a11y .btn { font-size: 1.2rem; padding: 16px; }
+body.a11y .p-live .cage-ball { width: 110px; height: 110px; font-size: 3.4rem; }
+body.a11y .p-live .hist .h-ball { width: 52px; height: 52px; font-size: 1.4rem; }
+body.a11y .toast { font-size: 1.3rem; }
+body.a11y.screen .s-left .cage-ball { font-size: min(18vw, 30vh); }
+body.a11y.screen .last-balls .h-ball { width: 11vh; height: 11vh; font-size: 5vh; }
+body.a11y.screen .hype { font-size: clamp(1.6rem, 3.4vw, 3rem); }
+body.a11y.screen .cnt, body.a11y.screen .phase { font-size: 130%; }
+body.a11y.screen .auto-timer { font-size: clamp(1.4rem, 2.6vw, 2.4rem); }
+body.in-game .lang-sel { display: none; }
+.lang-in { width: auto; padding: 6px 8px; border-radius: 10px; background: var(--bg2); color: var(--text); border: 2px solid var(--gold-d); }
+.team-board { margin-bottom: 76px; }
 `,
   },
   '/js/common.js': {
@@ -2079,9 +2409,10 @@ window.Loto = (function () {
   const playUrl = (code) => location.origin + '/j/' + code;
   const screenUrl = (code) => location.origin + '/s/' + code;
 
-  function connectSSE(url, onState, onConn) {
+  function connectSSE(url, onState, onConn, extra) {
     const es = new EventSource(url);
     es.addEventListener('state', (e) => { try { onState(JSON.parse(e.data)); } catch (err) { console.error(err); } });
+    for (const [k, f] of Object.entries(extra || {})) es.addEventListener(k, (e) => { try { f(JSON.parse(e.data)); } catch (err) { console.error(err); } });
     es.onopen = () => onConn && onConn(true);
     es.onerror = () => onConn && onConn(false);
     return es;
@@ -2147,11 +2478,11 @@ window.Loto = (function () {
       if (this.enabled) this.speak('Voix activée');
       return this.enabled;
     },
-    voices() { return speechSynthesis.getVoices().filter((x) => x.lang && x.lang.toLowerCase().startsWith('fr')); },
+    voices() { return speechSynthesis.getVoices().filter((x) => x.lang && x.lang.toLowerCase().startsWith(I18n.lang)); },
     speak(text, o = {}) {
       if (!this.supported || !this.enabled) return;
-      const u = new SpeechSynthesisUtterance(String(text));
-      u.lang = 'fr-FR'; u.rate = o.rate || 0.95; u.pitch = o.pitch || 1;
+      const u = new SpeechSynthesisUtterance(I18n.tr(String(text)));
+      u.lang = I18n.locale(); u.rate = o.rate || 0.95; u.pitch = o.pitch || 1;
       const v = this.voices();
       const chosen = o.alt && v.length > 1 ? v[1] : v[0];
       if (chosen) u.voice = chosen;
@@ -2159,7 +2490,7 @@ window.Loto = (function () {
       speechSynthesis.speak(u);
     },
     number(n) {
-      if (this.style === 'sobre') {
+      if (this.style === 'sobre' || I18n.lang !== 'fr') {
         this.speak(n);
         if (this.repeat) this.speak(n, { queue: true });
         return;
@@ -2204,6 +2535,28 @@ window.Loto = (function () {
       }[name];
       if (seq) seq.forEach(([f, d, l, ty, v]) => this.tone(f, t + d, l, ty || 'sine', v || 0.22));
     },
+  };
+  // Musique d'attente (pauses, avant le départ) : petite mélodie synthétisée, ou un fichier / flux audio donné par l'animateur
+  const Music = {
+    timer: null, el: null, key: '',
+    start(kind, url) {
+      const key = kind + '|' + url;
+      if (this.key === key) return;
+      this.stop(); this.key = key;
+      if (kind === 'url' && url) { this.el = new Audio(url); this.el.loop = true; this.el.volume = 0.5; this.el.play().catch(() => { this.key = ''; }); }
+      else if (kind === 'synth') {
+        const mel = [0, 4, 7, 12, 7, 4, 2, 5, 9, 14, 9, 5, 3, 7, 10, 15, 10, 7, 0, 4, 7, 12, 7, 4];
+        let i = 0;
+        this.timer = setInterval(() => {
+          if (!Sound.ctx || Sound.ctx.state !== 'running') return;
+          const f = 261.63 * Math.pow(2, mel[i % mel.length] / 12), t = Sound.ctx.currentTime;
+          Sound.tone(f, t, 0.5, 'triangle', 0.06);
+          if (i % 6 === 0) Sound.tone(f / 2, t, 1.6, 'sine', 0.05);
+          i++;
+        }, 380);
+      }
+    },
+    stop() { clearInterval(this.timer); this.timer = null; if (this.el) { this.el.pause(); this.el = null; } this.key = ''; },
   };
   document.addEventListener('pointerdown', () => Sound.unlock(), { once: false, passive: true });
 
@@ -2284,7 +2637,149 @@ window.Loto = (function () {
     return winners.filter((w) => !seen.has(w.pid) && seen.add(w.pid)).map(chip);
   };
 
-  return { hostId, acctToken, setAcctToken, cartonFromSeed, Sound, applyTheme, installButton, mix, $, h, api, getCode, playUrl, screenUrl, connectSSE, renderQR, makeBoard, Voice, toast, confetti, chip, winnersChips };
+
+  /* ---------- Langues (écrans joueur : français / English / Español) ---------- */
+  const BADGES = { first: ['🥇', 'Premier gagnant'], win: ['🏆', 'Gagnant'], loyal: ['⭐', 'Fidèle'], near: ['😅', 'Presque !'] };
+  const badgeStr = (a) => (a || []).map((k) => (BADGES[k] ? BADGES[k][0] : '')).join('');
+  const I18n = (() => {
+    const supported = ['fr', 'en', 'es'];
+    let lang = 'fr';
+    try { const q = new URLSearchParams(location.search).get('lang'); if (supported.includes(q)) localStorage.setItem('loto:lang', q); lang = localStorage.getItem('loto:lang') || 'fr'; } catch (_) {}
+    if (!supported.includes(lang)) lang = 'fr';
+    const idx = () => (lang === 'es' ? 1 : 0);
+    const D = {
+      'Oups': ['Oops', 'Vaya'], 'Accueil': ['Home', 'Inicio'],
+      'Ton pseudo': ['Your nickname', 'Tu apodo'], 'Ex : Marie': ['E.g. Mary', 'Ej.: María'], 'Ton avatar': ['Your avatar', 'Tu avatar'],
+      '🎟️ REJOINDRE LA PARTIE': ['🎟️ JOIN THE GAME', '🎟️ UNIRSE A LA PARTIDA'], 'Partie': ['Game', 'Partida'],
+      'Ta table / équipe': ['Your table / team', 'Tu mesa / equipo'], 'Choisis ta table…': ['Choose your table…', 'Elige tu mesa…'],
+      '🔑 J\\'ai déjà rejoint cette partie': ['🔑 I already joined this game', '🔑 Ya me uní a esta partida'],
+      'Tu changes de téléphone ou tu as fermé la page ? Retape ton pseudo et ton code à 4 chiffres (donné à l\\'inscription).': ['New phone, or closed the page? Type your nickname and your 4-digit code again (given when you joined).', '¿Cambias de teléfono o cerraste la página? Escribe de nuevo tu apodo y tu código de 4 cifras (dado al inscribirte).'],
+      'Pseudo': ['Nickname', 'Apodo'], 'Code': ['Code', 'Código'], 'RETROUVER MES CARTONS': ['GET MY CARDS BACK', 'RECUPERAR MIS CARTONES'],
+      '🎟️ TES CARTONS': ['🎟️ YOUR CARDS', '🎟️ TUS CARTONES'], 'Maximum': ['Maximum', 'Máximo'], 'cartons': ['cards', 'cartones'],
+      '🎲 Cartons tirés au sort': ['🎲 Random cards', '🎲 Cartones al azar'], '✍️ Cartons que je compose moi-même': ['✍️ Cards I fill in myself', '✍️ Cartones que relleno yo'],
+      '➕ Créer un carton (je choisis mes 15 numéros)': ['➕ Create a card (I pick my 15 numbers)', '➕ Crear un cartón (elijo mis 15 números)'],
+      '🔑 Ton code de reprise :': ['🔑 Your recovery code:', '🔑 Tu código de recuperación:'],
+      'Note-le : il permet de retrouver tes cartons depuis un autre téléphone.': ['Write it down: it lets you get your cards back from another phone.', 'Anótalo: te permite recuperar tus cartones desde otro teléfono.'],
+      '✅ VALIDER MES CARTONS': ['✅ CONFIRM MY CARDS', '✅ CONFIRMAR MIS CARTONES'], '🎲 Valider et retirer de nouveaux numéros au sort': ['🎲 Confirm and draw new random numbers', '🎲 Confirmar y sortear números nuevos'],
+      'Annuler': ['Cancel', 'Cancelar'], '✍️ Choisis tes 15 numéros': ['✍️ Pick your 15 numbers', '✍️ Elige tus 15 números'], 'TON CARTON': ['YOUR CARD', 'TU CARTÓN'],
+      '🎲 Compléter au hasard': ['🎲 Fill in randomly', '🎲 Completar al azar'], 'AJOUTER CE CARTON': ['ADD THIS CARD', 'AÑADIR ESTE CARTÓN'],
+      'EN ATTENTE': ['WAITING', 'EN ESPERA'], 'TERMINÉ': ['FINISHED', 'TERMINADO'], 'Tirages': ['Draws', 'Sorteos'],
+      'QUINE': ['LINE', 'LÍNEA'], 'DOUBLE QUINE': ['TWO LINES', 'DOS LÍNEAS'], 'CARTON PLEIN': ['FULL HOUSE', 'BINGO'],
+      '🎟️ Mes cartons': ['🎟️ My cards', '🎟️ Mis cartones'], '🔢 Tableau': ['🔢 Board', '🔢 Tablero'], '🏅 Tables': ['🏅 Tables', '🏅 Mesas'],
+      '⏳ La partie est déjà commencée.': ['⏳ The game has already started.', '⏳ La partida ya ha empezado.'], 'Tu recevras tes cartons à la prochaine manche !': ['You will get your cards for the next round!', '¡Recibirás tus cartones en la próxima ronda!'],
+      '⏳ En attente du départ de l\\'animateur…': ['⏳ Waiting for the host to start…', '⏳ Esperando que el animador empiece…'],
+      '✏️ Modifier mes cartons': ['✏️ Edit my cards', '✏️ Modificar mis cartones'], 'Surligner les numéros sortis': ['Highlight drawn numbers', 'Resaltar los números salidos'],
+      'Cocher automatiquement': ['Tick automatically', 'Marcar automáticamente'], 'Affichage compact (2 cartons par ligne)': ['Compact display (2 cards per row)', 'Vista compacta (2 cartones por fila)'],
+      'Annoncer les numéros à voix haute': ['Read numbers out loud', 'Anunciar los números en voz alta'], '👁 Affichage malvoyants (gros caractères + voix)': ['👁 Low-vision display (large text + voice)', '👁 Pantalla para baja visión (letra grande + voz)'],
+      '🔑 Code de reprise :': ['🔑 Recovery code:', '🔑 Código de recuperación:'],
+      'Touche un numéro pour le cocher. Les gagnants sont détectés automatiquement par le serveur 🏆': ['Tap a number to tick it. Winners are detected automatically by the server 🏆', 'Toca un número para marcarlo. El servidor detecta a los ganadores automáticamente 🏆'],
+      'Suivi en direct': ['Live follow-up', 'Seguimiento en directo'], 'Coche tes cartons papier en suivant les numéros ici ou sur l\\'écran 👀': ['Tick your paper cards by following the numbers here or on the screen 👀', 'Marca tus cartones de papel siguiendo los números aquí o en la pantalla 👀'],
+      'SUPER !': ['GREAT!', '¡GENIAL!'], '🏆 BRAVO !': ['🏆 WELL DONE!', '🏆 ¡BRAVO!'], '🏁 MERCI !': ['🏁 THANK YOU!', '🏁 ¡GRACIAS!'], 'FERMER': ['CLOSE', 'CERRAR'], '⚠️ ATTENTION': ['⚠️ WARNING', '⚠️ ATENCIÓN'], "J'AI COMPRIS": ['GOT IT', 'ENTENDIDO'],
+      '🎁 Tu as gagné la tombola !': ['🎁 You won the raffle!', '🎁 ¡Has ganado la tómbola!'], 'Pause': ['Break', 'Pausa'], '🎁 Mes lots :': ['🎁 My prizes:', '🎁 Mis premios:'],
+      'Partie introuvable': ['Game not found', 'Partida no encontrada'], 'Partie terminée': ['Game over', 'Partida terminada'], 'Retiré de la partie': ['Removed from the game', 'Retirado de la partida'],
+      "Vérifie le code. Si la partie date un peu, le serveur a peut-être redémarré : demande à l'animateur d'en créer une nouvelle.": ['Check the code. If the game is a bit old, the server may have restarted: ask the host to create a new one.', 'Comprueba el código. Si la partida es antigua, el servidor puede haberse reiniciado: pide al animador que cree una nueva.'],
+      "Cette partie est finie. Merci d'avoir joué !": ['This game is over. Thanks for playing!', 'Esta partida ha terminado. ¡Gracias por jugar!'], "L'animateur t'a retiré de la partie.": ['The host removed you from the game.', 'El animador te ha retirado de la partida.'],
+      'Choisis un pseudo !': ['Choose a nickname!', '¡Elige un apodo!'], 'Choisis ta table !': ['Choose your table!', '¡Elige tu mesa!'],
+      "Ce pseudo est déjà pris. Si c'est toi, ouvre « J'ai déjà rejoint cette partie » plus bas.": ['This nickname is taken. If it is you, open “I already joined this game” below.', 'Este apodo ya está en uso. Si eres tú, abre «Ya me uní a esta partida» más abajo.'],
+      'Cette partie est terminée.': ['This game is over.', 'Esta partida ha terminado.'], 'La partie est pleine.': ['The game is full.', 'La partida está llena.'],
+      'Aucun joueur avec ce pseudo.': ['No player with this nickname.', 'Ningún jugador con este apodo.'], 'Code incorrect.': ['Wrong code.', 'Código incorrecto.'],
+      'Trop tard : les cartons sont verrouillés une fois la partie commencée.': ['Too late: cards are locked once the game has started.', 'Demasiado tarde: los cartones se bloquean cuando empieza la partida.'],
+      'Prends au moins un carton.': ['Take at least one card.', 'Coge al menos un cartón.'], 'Trop de cartons.': ['Too many cards.', 'Demasiados cartones.'], 'Un de tes cartons est invalide.': ['One of your cards is invalid.', 'Uno de tus cartones no es válido.'],
+      'Installer l\\'appli': ['Install the app', 'Instalar la app'], '📲 Installer comme une appli': ['📲 Install as an app', '📲 Instalar como app'],
+      '📡 Reconnexion…': ['📡 Reconnecting…', '📡 Reconectando…'],
+      '🎰 LOTO LIVE': ['🎰 LOTO LIVE', '🎰 LOTO LIVE'], 'En ligne ou en salle · écran projeté · cartons sur téléphone': ['Online or in the room · big screen · cards on your phone', 'En línea o en la sala · pantalla grande · cartones en el móvil'],
+      "🎤 Je suis l'animateur": ["🎤 I'm the host", '🎤 Soy el animador'], 'CRÉER / REPRENDRE UNE PARTIE': ['CREATE / RESUME A GAME', 'CREAR / REANUDAR UNA PARTIDA'],
+      '📱 Je veux jouer': ['📱 I want to play', '📱 Quiero jugar'], 'ENTRER': ['ENTER', 'ENTRAR'], "Ou scanne le QR code affiché sur l'écran.": ['Or scan the QR code shown on the screen.', 'O escanea el código QR de la pantalla.'],
+      '🖨 Cartons papier': ['🖨 Paper cards', '🖨 Cartones de papel'], 'Générer des cartons numérotés à imprimer (PDF)': ['Generate numbered cards to print (PDF)', 'Generar cartones numerados para imprimir (PDF)'],
+      "Tu n'as pas encore de table : choisis-en une ci-dessous.": ['You have no table yet: pick one below.', 'Aún no tienes mesa: elige una abajo.'], "🏅 Choisis ta table dans l'onglet Tables": ['🏅 Pick your table in the Tables tab', '🏅 Elige tu mesa en la pestaña Mesas'],
+      '🏅 Classement des tables': ['🏅 Table ranking', '🏅 Clasificación de mesas'], 'Changer de table :': ['Change table:', 'Cambiar de mesa:'],
+      '🥇 Premier gagnant': ['🥇 First winner', '🥇 Primer ganador'], '🏆 Gagnant': ['🏆 Winner', '🏆 Ganador'], '⭐ Fidèle': ['⭐ Loyal player', '⭐ Jugador fiel'], '😅 Presque !': ['😅 So close!', '😅 ¡Casi!'],
+    };
+    const L = (en, es) => (lang === 'es' ? es : en);
+    const ph = (s) => (D[s] ? D[s][idx()] : s);
+    const P = [
+      [/^Total : (\\d+) cartons? \\/ (\\d+)$/, (m) => L(\`Total: \${m[1]} card\${m[1] > 1 ? 's' : ''} / \${m[2]}\`, \`Total: \${m[1]} cartón\${m[1] > 1 ? 'es' : ''} / \${m[2]}\`)],
+      [/^🎟️ (\\d+) cartons? en jeu$/, (m) => L(\`🎟️ \${m[1]} card\${m[1] > 1 ? 's' : ''} in play\`, \`🎟️ \${m[1]} cartón\${m[1] > 1 ? 'es' : ''} en juego\`)],
+      [/^reste (\\d+)$/, (m) => L(\`\${m[1]} left\`, \`faltan \${m[1]}\`)],
+      [/^CARTON (\\d+)( ✍️)?$/, (m) => L(\`CARD \${m[1]}\${m[2] || ''}\`, \`CARTÓN \${m[1]}\${m[2] || ''}\`)],
+      [/^❌ Le (\\d+) n'a pas été tiré !$/, (m) => L(\`❌ \${m[1]} has not been drawn!\`, \`❌ ¡El \${m[1]} no ha salido!\`)],
+      [/^(\\d+) numéros cochés alors qu'ils n'ont pas été tirés\\. Vérifie bien tes cartons !$/, (m) => L(\`\${m[1]} numbers ticked that were not drawn. Check your cards carefully!\`, \`\${m[1]} números marcados que no han salido. ¡Revisa bien tus cartones!\`)],
+      [/^🎉 (QUINE|DOUBLE QUINE|CARTON PLEIN)(?: \\(🎁 (.+)\\))? :$/, (m) => \`🎉 \${ph(m[1])}\${m[2] ? ' (🎁 ' + m[2] + ')' : ''}: \`],
+      [/^🎉 (QUINE|DOUBLE QUINE|CARTON PLEIN) gagnée !$/, (m) => L(\`🎉 \${ph(m[1])} won!\`, \`🎉 ¡\${ph(m[1])} ganada!\`)],
+      [/^🎉 (QUINE|DOUBLE QUINE|CARTON PLEIN) annoncée ! L'animateur vérifie…$/, (m) => L(\`🎉 \${ph(m[1])} called! The host is checking…\`, \`🎉 ¡\${ph(m[1])} cantada! El animador está comprobando…\`)],
+      [/^Tu as gagné la (QUINE|DOUBLE QUINE|CARTON PLEIN) !$/, (m) => L(\`You won the \${ph(m[1])}!\`, \`¡Has ganado la \${ph(m[1])}!\`)],
+      [/^(QUINE|DOUBLE QUINE|CARTON PLEIN)( · 🎁 .+)? :$/, (m) => \`\${ph(m[1])}\${m[2] || ''}: \`],
+      [/^🍀 Boule chance (\\d+) : c'est pour toi !$/, (m) => L(\`🍀 Lucky ball \${m[1]}: it's for you!\`, \`🍀 Bola de la suerte \${m[1]}: ¡es para ti!\`)],
+      [/^⭐ Boule chance : le (\\d+) !$/, (m) => L(\`⭐ Lucky ball: \${m[1]}!\`, \`⭐ Bola de la suerte: ¡el \${m[1]}!\`)],
+      [/^Réessaie dans (\\d+) s\\.$/, (m) => L(\`Try again in \${m[1]} s.\`, \`Inténtalo de nuevo en \${m[1]} s.\`)],
+      [/^Trop d'essais : réessaie dans (\\d+) s\\.$/, (m) => L(\`Too many tries: try again in \${m[1]} s.\`, \`Demasiados intentos: inténtalo en \${m[1]} s.\`)],
+      [/^Impossible de rejoindre \\((.+)\\)$/, (m) => L(\`Could not join (\${m[1]})\`, \`No se pudo unir (\${m[1]})\`)],
+      [/^Erreur \\((.+)\\)$/, (m) => L(\`Error (\${m[1]})\`, \`Error (\${m[1]})\`)],
+      [/^⏸ (.+)$/, (m) => \`⏸ \${D[m[1]] ? D[m[1]][idx()] : m[1]}\`],
+      [/^(\\d+) pts?$/, (m) => \`\${m[1]} pt\${m[1] > 1 ? 's' : ''}\`],
+      [/^(\\d+) joueurs?$/, (m) => L(\`\${m[1]} player\${m[1] > 1 ? 's' : ''}\`, \`\${m[1]} jugador\${m[1] > 1 ? 'es' : ''}\`)],
+    ];
+    const tr = (s) => {
+      if (lang === 'fr' || typeof s !== 'string' || !s.trim()) return s;
+      const lead = s.match(/^\\s*/)[0], trail = s.match(/\\s*$/)[0], core = s.trim();
+      let out = null;
+      if (D[core]) out = D[core][idx()];
+      else for (const [re, fn] of P) { const m = re.exec(core); if (m) { out = fn(m); break; } }
+      return out === null ? s : lead + out + trail;
+    };
+    const done = new WeakMap();
+    const doNode = (n) => {
+      if (n.nodeType === 3) {
+        const p = n.parentNode && n.parentNode.nodeName;
+        if (p === 'SCRIPT' || p === 'STYLE' || p === 'TEXTAREA') return;
+        if (done.get(n) === n.data) return;
+        const v = tr(n.data);
+        if (v !== n.data) { n.data = v; }
+        done.set(n, n.data);
+      } else if (n.nodeType === 1) {
+        for (const a of ['placeholder', 'title', 'aria-label']) if (n.hasAttribute && n.hasAttribute(a)) { const v = tr(n.getAttribute(a)); if (v !== n.getAttribute(a)) n.setAttribute(a, v); }
+        n.childNodes.forEach(doNode);
+      }
+    };
+    let obs = null;
+    function init(opts) {
+      opts = opts || {};
+      document.documentElement.lang = lang;
+      if (lang !== 'fr') {
+        doNode(document.body);
+        obs = new MutationObserver((ml) => { for (const m of ml) { if (m.type === 'characterData') doNode(m.target); else if (m.type === 'attributes') doNode(m.target); else m.addedNodes.forEach(doNode); } });
+        obs.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['placeholder', 'title'] });
+      }
+      if (opts.select !== false) document.body.append(makeSelect('lang-sel'));
+    }
+    function makeSelect(cls) {
+      const sel = h('select', { class: cls || '', 'aria-label': 'Language', onchange: (e) => { try { localStorage.setItem('loto:lang', e.target.value); } catch (_) {} location.reload(); } },
+        h('option', { value: 'fr', text: '🌐 Français' }), h('option', { value: 'en', text: '🌐 English' }), h('option', { value: 'es', text: '🌐 Español' }));
+      sel.value = lang; return sel;
+    }
+    return { get lang() { return lang; }, tr, init, makeSelect, locale: () => ({ fr: 'fr-FR', en: 'en-GB', es: 'es-ES' })[lang] };
+  })();
+
+  /* ---------- Affichage malvoyants : gros caractères, contraste fort, voix qui répète le dernier numéro ---------- */
+  const A11y = {
+    on: (() => { try { const q = new URLSearchParams(location.search).get('a11y'); if (q === '1') localStorage.setItem('loto:a11y', '1'); if (q === '0') localStorage.setItem('loto:a11y', '0'); return localStorage.getItem('loto:a11y') === '1'; } catch (_) { return false; } })(),
+    apply() { document.body.classList.toggle('a11y', this.on); },
+    set(v) {
+      this.on = !!v; try { localStorage.setItem('loto:a11y', this.on ? '1' : '0'); } catch (_) {}
+      this.apply();
+      if (this.on && Voice.supported && !Voice.enabled) Voice.toggle();
+    },
+    repeat(getLast, every) { // redit le dernier numéro toutes les \`every\` secondes tant que le mode est actif
+      setInterval(() => {
+        if (!this.on || !Voice.enabled || !Voice.supported) return;
+        const n = getLast(); if (!n) return;
+        if (speechSynthesis.speaking || speechSynthesis.pending) return;
+        Voice.speak(I18n.lang === 'fr' ? \`Dernier numéro : \${n}\` : (I18n.lang === 'es' ? \`Último número: \${n}\` : \`Last number: \${n}\`), { queue: true });
+      }, (every || 15) * 1000);
+    },
+  };
+
+  return { I18n, A11y, BADGES, badgeStr, Music, hostId, acctToken, setAcctToken, cartonFromSeed, Sound, applyTheme, installButton, mix, $, h, api, getCode, playUrl, screenUrl, connectSSE, renderQR, makeBoard, Voice, toast, confetti, chip, winnersChips };
 })();
 `,
   },
@@ -2292,7 +2787,7 @@ window.Loto = (function () {
     type: 'text/javascript; charset=utf-8',
     body: `(function () {
   const { $, h, api, getCode, playUrl, screenUrl, connectSSE, renderQR, makeBoard, Voice, Sound, toast, chip, winnersChips,
-    applyTheme, installButton, acctToken, setAcctToken } = Loto;
+    applyTheme, installButton, acctToken, setAcctToken, badgeStr, BADGES } = Loto;
 
   const setupView = $('#setupView'), consoleView = $('#consoleView');
   const readJSON = (k) => { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch (_) { return null; } };
@@ -2314,7 +2809,9 @@ window.Loto = (function () {
     bad_login: 'Nom ou mot de passe incorrect.', locked: 'Trop d\\'essais, réessaie dans une minute.', name_taken: 'Ce nom est déjà pris.',
     bad_username: 'Nom : 3 caractères minimum (lettres, chiffres).', weak_password: 'Mot de passe : 6 caractères minimum.',
     bad_code: 'Code d\\'inscription incorrect.', bad_logo: 'Logo trop lourd ou illisible.', bad_num: 'Numéro de carton invalide.',
-    bad_carton: 'Il faut 15 numéros différents entre 1 et 90.',
+    bad_carton: 'Il faut 15 numéros différents entre 1 et 90.', overlap: 'Ces numéros chevauchent une vente déjà enregistrée.',
+    buyer_required: 'Indique le nom de l\\'acheteur.', bad_range: 'Plage de numéros invalide.', no_candidates: 'Aucun joueur à tirer au sort.',
+    not_online: 'Réservé aux parties en ligne.', bad_number: 'Numéro invalide.',
   })[e.message] || ('Erreur (' + e.message + ')');
 
   /* ---------------- thème ---------------- */
@@ -2363,8 +2860,12 @@ window.Loto = (function () {
     c2.addEventListener('input', () => { usedC2 = true; live(); });
     name.addEventListener('input', live);
     showLogo();
+    const presets = h('div', { class: 'chips-row' }, [['🎄 Noël', '#e53935', '#0f3d1e'], ['🎪 Kermesse', '#ffb300', '#1a237e'], ['🕺 Années 80', '#ff2d95', '#1b0a3c'],
+      ['🎃 Halloween', '#ff7a00', '#150a22'], ['🐣 Printemps', '#7cb342', '#1d3b2a'], ['🏖 Été', '#00bcd4', '#0b2a4a']].map(([label, a, b]) =>
+      h('button', { class: 'btn ghost small', type: 'button', text: label, onclick: () => { c1.value = a; c2.value = b; usedC1 = usedC2 = true; live(); } })));
     const m = modal('🎨 Thème de la partie', h('div', {},
       h('p', { style: 'color:var(--text2);margin-bottom:10px', text: 'Le nom, le logo et les couleurs apparaissent sur l\\'écran projeté et sur les téléphones des joueurs.' }),
+      field('Thèmes prêts à l\\'emploi', presets),
       field('Nom affiché (à la place de « LOTO »)', name),
       h('div', { class: 'row' }, field('Couleur principale (titres, boutons)', c1), field('Couleur de fond', c2)),
       field('Logo de l\\'association (image)', h('div', {}, file, h('div', { style: 'margin-top:8px' }, prev,
@@ -2428,6 +2929,25 @@ window.Loto = (function () {
 
   /* ---------------- historique + récapitulatif ---------------- */
   const fmtDate = (ms) => new Date(ms).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' });
+  async function openDashboard() {
+    const box = h('div', {}, h('p', { text: 'Chargement…' }));
+    modal('📊 Tableau de bord', box);
+    try {
+      const r = await api('/api/dashboard');
+      box.innerHTML = '';
+      if (!account) box.append(h('p', { style: 'color:var(--text2);margin-bottom:8px', text: 'Sans compte, les statistiques sont liées à cet appareil. Connecte-toi pour les retrouver partout.' }));
+      if (!r.games.length) { box.append(h('p', { text: 'Aucune soirée à afficher pour l\\'instant : les parties vides (essais) ne sont pas comptées.' })); return; }
+      const t = r.totals;
+      box.append(h('div', { class: 'dash-tiles' }, [['Soirées', t.soirees], ['Joueurs (cumul)', t.joueurs], ['Cartons joués', t.cartons], ['Boules tirées', t.boules], ['Gains', t.gagnants], ['Cartons vendus', t.cartonsVendus]].map(([k, v]) => h('div', { class: 'dash-tile' }, h('b', { class: 'display', text: String(v) }), h('span', { class: 'tiny', text: k })))));
+      const max = Math.max(1, ...r.games.map((g) => g.players));
+      box.append(h('h3', { text: 'Joueurs par soirée', style: 'margin:14px 0 6px' }),
+        h('div', { class: 'dash-bars' }, r.games.slice(-16).map((g) => h('div', { class: 'dash-col', title: \`\${fmtDate(g.createdAt)} · \${g.players} joueurs\` },
+          h('span', { class: 'v', text: String(g.players) }), h('div', { class: 'bar', style: \`height:\${Math.max(4, Math.round(g.players / max * 100))}px\` }), h('span', { class: 'd', text: new Date(g.createdAt).toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit' }) })))));
+      r.games.slice().reverse().forEach((g) => box.append(h('div', { class: 'hist-item', onclick: async () => { try { openRecap(await api('/api/history/' + g.code)); } catch (e) { toast(errText(e)); } } },
+        h('b', { class: 'display', style: 'color:var(--gold)', text: g.code }),
+        h('span', { style: 'flex:1', text: \`\${fmtDate(g.createdAt)} · \${g.mode === 'online' ? '📱' : '🎟️'} · \${g.players} joueur(s) · \${g.drawn} boules · \${g.wins} gain(s)\${g.parties > 1 ? ' · ' + g.parties + ' parties' : ''}\` }))));
+    } catch (e) { box.textContent = errText(e); }
+  }
   async function openHistory() {
     const list = h('div', {}, h('p', { text: 'Chargement…' }));
     modal('📜 Mes parties précédentes', list);
@@ -2448,13 +2968,10 @@ window.Loto = (function () {
   function miniCarton(rows, marked) {
     return h('div', { class: 'mini-carton' }, rows.map((r) => h('div', { class: 'mr' }, r.map((n) => h('div', { class: 'mn' + (marked && marked.has(n) ? ' on' : ''), text: String(n) })))));
   }
-  function recapNode(r) {
-    const box = h('div', { class: 'print-area recap' });
-    box.append(h('h2', { text: \`Récapitulatif · partie \${r.code}\` }),
-      h('div', { class: 'tiny', text: \`\${r.mode === 'online' ? 'En ligne' : 'En réel'} · \${fmtDate(r.createdAt)}\${r.endedAt ? ' → ' + fmtDate(r.endedAt) : ''} · \${r.players.length} joueur(s)\` }));
-    if (!r.results.length) box.append(h('p', { text: 'Aucun gagnant enregistré.' }));
-    r.results.forEach((res, i) => {
-      const man = r.manches.find((m) => m.manche === res.manche);
+  function recapSection(box, results, manches) {
+    if (!results.length) box.append(h('p', { text: 'Aucun gagnant enregistré.' }));
+    results.forEach((res, i) => {
+      const man = manches.find((m) => m.manche === res.manche);
       const marked = new Set(man ? man.drawn.slice(0, res.atDraw) : []);
       const row = h('div', { class: 'res' }, h('b', { text: \`\${i + 1}. \${res.phase} (manche \${res.manche})\${res.prize ? ' · 🎁 ' + res.prize : ''}\` }),
         h('div', { class: 'tiny', text: \`gagnée au \${res.atDraw}ᵉ numéro tiré\` }));
@@ -2463,18 +2980,61 @@ window.Loto = (function () {
       box.append(row);
     });
     box.append(h('h3', { text: 'Numéros tirés, dans l\\'ordre' }));
-    r.manches.forEach((m) => box.append(h('div', { class: 'drawn-list' }, h('b', { text: \`Manche \${m.manche} (\${m.drawn.length}) : \` }), m.drawn.join(' · '))));
+    manches.forEach((m) => box.append(h('div', { class: 'drawn-list' }, h('b', { text: \`Manche \${m.manche} (\${m.drawn.length}) : \` }), m.drawn.join(' · '))));
+  }
+  function recapNode(r) {
+    const box = h('div', { class: 'print-area recap' });
+    box.append(h('h2', { text: \`Bilan de la soirée · partie \${r.code}\` }),
+      h('div', { class: 'tiny', text: \`\${r.mode === 'online' ? 'En ligne' : 'En réel'} · \${fmtDate(r.createdAt)}\${r.endedAt ? ' → ' + fmtDate(r.endedAt) : ''} · \${r.players.length} joueur(s)\` }));
+    const st = r.stats;
+    if (st) {
+      const f = [\`\${st.players} joueur\${st.players > 1 ? 's' : ''} · \${st.cartons} cartons\`, \`\${st.drawn} numéros tirés\`, \`\${st.wins} gagnant\${st.wins > 1 ? 's' : ''} annoncé\${st.wins > 1 ? 's' : ''}\`,
+        st.fastest ? \`⚡ le plus rapide : \${st.fastest.phase} au \${st.fastest.atDraw}ᵉ numéro\${st.fastest.pseudo ? ' (' + st.fastest.pseudo + ')' : ''}\` : '',
+        st.near ? \`😅 le plus souvent à 1 numéro : \${st.near.pseudo} (\${st.near.n} fois)\` : ''].filter(Boolean);
+      box.append(h('p', { style: 'margin:6px 0', text: f.join(' · ') }));
+    }
+    if (r.teams && r.teams.length) {
+      box.append(h('h3', { text: '🏅 Classement des tables' }));
+      r.teams.forEach((t, i) => box.append(h('div', { text: \`\${i + 1}. \${t.name} : \${t.points} point\${t.points > 1 ? 's' : ''} · \${t.wins} gain\${t.wins > 1 ? 's' : ''} · \${t.members} joueur\${t.members > 1 ? 's' : ''}\` })));
+    }
+    const bd = (r.players || []).filter((p) => p.badges && p.badges.length);
+    if (bd.length) {
+      box.append(h('h3', { text: '🎖 Badges de la soirée' }));
+      bd.forEach((p) => box.append(h('div', { text: \`\${p.avatar} \${p.pseudo} : \${p.badges.map((k) => BADGES[k][0] + ' ' + BADGES[k][1]).join(', ')}\` })));
+    }
+    (r.parties || []).forEach((p) => { box.append(h('h3', { text: \`Partie \${p.n}\` })); recapSection(box, p.results, p.manches); });
+    if ((r.parties || []).length) box.append(h('h3', { text: \`Partie \${r.partie}\` }));
+    recapSection(box, r.results, r.manches);
+    if (r.tombolaLog && r.tombolaLog.length) {
+      box.append(h('h3', { text: '🎁 Tombola' }));
+      r.tombolaLog.forEach((t) => box.append(h('div', { text: \`\${t.prize || 'Lot'} → \${t.kind === 'player' ? t.avatar + ' ' + t.pseudo : 'carton ' + t.ref + (t.buyer ? ' (' + t.buyer + ')' : '')}\` })));
+    }
+    if (r.sales && r.sales.length) {
+      const tot = r.sales.reduce((a, x) => a + x.to - x.from + 1, 0);
+      box.append(h('h3', { text: \`🎟️ Ventes de cartons : \${tot}\` }));
+      r.sales.forEach((x) => box.append(h('div', { text: \`\${x.buyer} : n° \${x.from}\${x.to > x.from ? ' à ' + x.to : ''} (\${x.to - x.from + 1})\` })));
+    }
     return box;
   }
   function recapCsv(r) {
     const q = (v) => '"' + String(v).replace(/"/g, '""') + '"';
-    const lines = [['Phase', 'Manche', 'Lot', 'Gagnant', 'Carton', 'Tirage n°'].map(q).join(';')];
-    r.results.forEach((res) => {
-      if (!res.winners.length) lines.push([res.phase, res.manche, res.prize || '', 'annoncé en salle', '', res.atDraw].map(q).join(';'));
-      res.winners.forEach((w) => lines.push([res.phase, res.manche, res.prize || '', w.pseudo, w.carton, res.atDraw].map(q).join(';')));
-    });
-    lines.push('', ['Manche', 'Numéros tirés (dans l\\'ordre)'].map(q).join(';'));
-    r.manches.forEach((m) => lines.push([m.manche, m.drawn.join(' ')].map(q).join(';')));
+    const lines = [['Partie', 'Phase', 'Manche', 'Lot', 'Gagnant', 'Carton', 'Tirage n°', 'Table'].map(q).join(';')];
+    const parts = [...(r.parties || []), { n: r.partie || 1, results: r.results, manches: r.manches }];
+    parts.forEach((pt) => pt.results.forEach((res) => {
+      if (!res.winners.length) lines.push([pt.n, res.phase, res.manche, res.prize || '', 'annoncé en salle', '', res.atDraw, ''].map(q).join(';'));
+      res.winners.forEach((w) => lines.push([pt.n, res.phase, res.manche, res.prize || '', w.pseudo, w.carton, res.atDraw, w.team || ''].map(q).join(';')));
+    }));
+    lines.push('', ['Partie', 'Manche', 'Numéros tirés (dans l\\'ordre)'].map(q).join(';'));
+    parts.forEach((pt) => pt.manches.forEach((m) => lines.push([pt.n, m.manche, m.drawn.join(' ')].map(q).join(';'))));
+    const st = r.stats;
+    if (st) { lines.push('', ['Statistiques', 'Valeur'].map(q).join(';')); [['Joueurs', st.players], ['Cartons en jeu', st.cartons], ['Parties', st.parties], ['Numéros tirés', st.drawn], ['Gains annoncés', st.wins], ['Cartons vendus (réel)', st.sales]].forEach((x) => lines.push(x.map(q).join(';'))); }
+    if (r.teams && r.teams.length) { lines.push('', ['Table', 'Points', 'Gains', 'Joueurs'].map(q).join(';')); r.teams.forEach((t) => lines.push([t.name, t.points, t.wins, t.members].map(q).join(';'))); }
+    if (r.players && r.players.length) { lines.push('', ['Joueur', 'Table', 'Cartons', 'Badges'].map(q).join(';')); r.players.forEach((p) => lines.push([p.pseudo, p.team || '', p.cartons, (p.badges || []).map((k) => BADGES[k][1]).join(' / ')].map(q).join(';'))); }
+    if (r.tombolaLog && r.tombolaLog.length) { lines.push('', ['Tombola : lot', 'Gagnant'].map(q).join(';')); r.tombolaLog.forEach((t) => lines.push([t.prize || '', t.kind === 'player' ? t.pseudo : 'carton ' + t.ref + (t.buyer ? ' (' + t.buyer + ')' : '')].map(q).join(';'))); }
+    if (r.sales && r.sales.length) {
+      lines.push('', ['Acheteur', 'Du n°', 'Au n°', 'Nombre'].map(q).join(';'));
+      r.sales.forEach((x) => lines.push([x.buyer, x.from, x.to, x.to - x.from + 1].map(q).join(';')));
+    }
     return '﻿' + lines.join('\\r\\n');
   }
   function openRecap(r) {
@@ -2482,9 +3042,9 @@ window.Loto = (function () {
       const a = h('a', { href: URL.createObjectURL(new Blob([recapCsv(r)], { type: 'text/csv;charset=utf-8' })), download: \`loto-\${r.code}.csv\` });
       document.body.append(a); a.click(); a.remove();
     };
-    modal('📄 Récapitulatif', h('div', {},
+    modal('📄 Bilan de la soirée', h('div', {},
       h('div', { class: 'row no-print', style: 'margin-bottom:10px' },
-        h('button', { class: 'btn green', type: 'button', text: '🖨 Imprimer', onclick: () => window.print() }),
+        h('button', { class: 'btn green', type: 'button', text: '🖨 Imprimer / enregistrer en PDF', onclick: () => window.print() }),
         h('button', { class: 'btn ghost', type: 'button', text: '⬇ Exporter (CSV)', onclick: csv })),
       recapNode(r)));
   }
@@ -2502,24 +3062,178 @@ window.Loto = (function () {
         const marked = new Set(S.drawn);
         out.append(h('div', { class: 'verdict ' + (r.ok ? 'ok' : 'ko'), text: r.ok ? \`✅ VRAI GAGNANT · \${r.phase}\` : \`❌ PAS GAGNANT pour la \${r.phase}\` }),
           h('div', { style: 'text-align:center' }, miniCarton(r.rows, marked)),
-          h('p', { style: 'text-align:center;margin-top:6px', text: \`\${r.ref ? 'Carton ' + r.ref + ' · ' : ''}\${r.lines} ligne\${r.lines > 1 ? 's' : ''} complète\${r.lines > 1 ? 's' : ''} sur \${r.need} nécessaire\${r.need > 1 ? 's' : ''} · il manque \${r.missing} numéro\${r.missing > 1 ? 's' : ''} (sur \${r.drawnCount} tirés)\` }));
+          h('p', { style: 'text-align:center;margin-top:6px', text: \`\${r.ref ? 'Carton ' + r.ref + (r.buyer ? ' (acheté par ' + r.buyer + ')' : '') + ' · ' : ''}\${r.lines} ligne\${r.lines > 1 ? 's' : ''} complète\${r.lines > 1 ? 's' : ''} sur \${r.need} nécessaire\${r.need > 1 ? 's' : ''} · il manque \${r.missing} numéro\${r.missing > 1 ? 's' : ''} (sur \${r.drawnCount} tirés)\` }));
       } catch (e) { out.append(h('p', { style: 'color:#ff8a80;font-weight:700', text: errText(e) })); }
     };
+    const sel = new Set(), vk = h('div', { class: 'vk-grid' });
+    const syncNums = () => { numsIn.value = [...sel].sort((a, b) => a - b).join(' '); };
+    for (let n = 1; n <= 90; n++) {
+      const b = h('button', { class: 'vk', type: 'button', text: String(n), onclick: () => {
+        if (sel.has(n)) { sel.delete(n); b.classList.remove('on'); } else if (sel.size < 15) { sel.add(n); b.classList.add('on'); }
+        syncNums(); if (sel.size === 15) run({ numbers: [...sel] });
+      } });
+      vk.append(b);
+    }
     modal('🔎 Vérifier un carton papier', h('div', {},
       h('p', { style: 'color:var(--text2);margin-bottom:10px', text: \`Phase en cours : \${phase}. Série des cartons : \${S.serie}.\` }),
       field('Par son numéro (cartons imprimés avec la série ' + S.serie + ')', h('div', { class: 'row' }, numIn,
         h('button', { class: 'btn green', type: 'button', style: 'flex:none;width:auto;margin:0', text: 'Vérifier', onclick: () => run({ num: numIn.value }) }))),
       field('Ou en tapant ses numéros', h('div', { class: 'row' }, numsIn,
         h('button', { class: 'btn green', type: 'button', style: 'flex:none;width:auto;margin:0', text: 'Vérifier', onclick: () => run({ numbers: (numsIn.value.match(/\\d+/g) || []).map(Number) }) }))),
+      field('Ou en touchant ses 15 numéros (vérification automatique au 15ᵉ)', h('div', {}, vk,
+        h('button', { class: 'btn ghost small', type: 'button', text: 'Effacer la sélection', onclick: () => { sel.clear(); vk.querySelectorAll('.on').forEach((x) => x.classList.remove('on')); syncNums(); } }))),
       out));
   }
 
   /* ---------------- outils : pause, messages, lots, voix, co-animateur ---------------- */
   const act = (name, body) => api(\`/api/games/\${code}/host/\${name}\`, { method: 'POST', body: body || {}, hostToken: token })
-    .catch((e) => { toast('Erreur : ' + e.message); });
+    .catch((e) => { toast(/fetch|load failed|network/i.test(e.message) ? 'Pas de connexion : réessaie dans un instant' : 'Erreur : ' + errText(e)); });
+
+  function openRematch() {
+    const inputs = S.program.map((p, i) => h('input', { type: 'text', maxlength: 60, value: (S.prizes && S.prizes[i]) || '', placeholder: 'Lot' }));
+    const m = modal('🔁 Nouvelle partie, mêmes joueurs', h('div', {},
+      h('p', { style: 'color:var(--text2);margin-bottom:8px', text: 'Les joueurs gardent leur téléphone, leur pseudo et leur nombre de cartons (les cartons sont retirés au sort). Les résultats de la partie actuelle restent dans le récapitulatif.' }),
+      ...S.program.map((p, i) => field(\`\${i + 1}. \${p}\`, inputs[i])),
+      h('button', { class: 'btn big', type: 'button', text: '🔁 Lancer la nouvelle partie', onclick: async () => { const r = await act('rematch', { prizes: inputs.map((x) => x.value) }); if (r) { m.close(); toast('Nouvelle partie prête ✔'); } } })));
+  }
+
+  function toolsMore(body, sec, isHost) {
+    const btn = (text, onclick, cls = 'btn') => h('button', { class: cls, type: 'button', text, onclick });
+    // tombola
+    const kind = h('select', {}, h('option', { value: 'player', text: 'Un joueur connecté (en ligne)' }), h('option', { value: 'carton', text: 'Un numéro de carton papier' }));
+    const from = h('input', { type: 'number', min: 1, value: 1 }), to = h('input', { type: 'number', min: 1, value: 200 });
+    const tp = h('input', { type: 'text', maxlength: 60, placeholder: 'Lot de la tombola' });
+    const rangeRow = h('div', { class: 'row' }, field('Du n°', from), field('Au n°', to));
+    const tout = h('p', { style: 'font-weight:700;margin-top:6px' });
+    kind.onchange = () => rangeRow.classList.toggle('hidden', kind.value !== 'carton'); kind.onchange();
+    if (S.mode === 'online') kind.value = 'player'; else { kind.value = 'carton'; kind.onchange(); }
+    body.append(sec('🎰 Tombola', field('Tirer au sort', kind), rangeRow, field('Lot', tp),
+      h('div', { class: 'row' }, btn('🎰 Tirer au sort', async () => {
+        const r = await act('tombola', { kind: kind.value, from: Number(from.value), to: Number(to.value), prize: tp.value });
+        if (r && r.tombola) { const t = r.tombola; tout.textContent = t.kind === 'player' ? \`Gagnant : \${t.avatar} \${t.pseudo}\` : \`Carton \${t.ref}\${t.buyer ? ' · acheté par ' + t.buyer : ' · acheteur non enregistré'}\`; }
+      }), btn('Effacer l\\'écran', () => act('tombola_clear'), 'btn ghost')), tout));
+
+    // ventes de cartons
+    const sBuyer = h('input', { type: 'text', maxlength: 40, placeholder: 'Acheteur (nom)' });
+    const sFrom = h('input', { type: 'number', min: 1, placeholder: 'du n°' }), sTo = h('input', { type: 'number', min: 1, placeholder: 'au n° (vide = 1 seul)' });
+    const sList = h('div', {}), sErr = h('p', { style: 'color:#ff8a80;font-weight:700' });
+    const loadSales = async () => {
+      try {
+        const r = await api(\`/api/games/\${code}/host/sales\`, { hostToken: token });
+        sList.innerHTML = '';
+        const tot = r.sales.reduce((a, x) => a + x.to - x.from + 1, 0);
+        sList.append(h('p', { class: 'tiny', text: \`\${tot} carton\${tot > 1 ? 's' : ''} vendu\${tot > 1 ? 's' : ''} · \${r.sales.length} vente\${r.sales.length > 1 ? 's' : ''}\` }));
+        r.sales.slice().reverse().forEach((x) => sList.append(h('div', { class: 'sale-row' }, h('span', { text: \`\${x.buyer} : n° \${x.from}\${x.to > x.from ? ' à ' + x.to : ''}\` }),
+          btn('✕', async () => { await act('unsale', { id: x.id }); loadSales(); }, 'btn ghost small'))));
+      } catch (_) { /* hors ligne */ }
+    };
+    body.append(sec('🎟️ Ventes de cartons papier',
+      h('p', { style: 'color:var(--text2);margin-bottom:6px', text: \`Note qui a acheté quels numéros (série \${S.serie}). Quand tu vérifies un carton ou fais une tombola, l'acheteur s'affiche.\` }),
+      sBuyer, h('div', { class: 'row' }, sFrom, sTo),
+      btn('➕ Enregistrer la vente', async () => {
+        sErr.textContent = '';
+        try {
+          await api(\`/api/games/\${code}/host/sale\`, { method: 'POST', hostToken: token, body: { buyer: sBuyer.value, from: Number(sFrom.value), to: Number(sTo.value) || Number(sFrom.value) } });
+          sBuyer.value = ''; sFrom.value = ''; sTo.value = ''; loadSales();
+        } catch (e) { sErr.textContent = errText(e); }
+      }), sErr, sList));
+    loadSales();
+    if (!isHost) return;
+
+    // boule chance
+    const ln = h('input', { type: 'number', min: 1, max: 90, placeholder: 'N° (vide = au hasard)' }), lp = h('input', { type: 'text', maxlength: 60, placeholder: 'Lot bonus' });
+    const cur = h('p', { style: 'font-weight:700;margin-top:6px' });
+    const paintL = (l) => { cur.textContent = l ? \`Boule chance secrète : n° \${l.n}\${l.prize ? ' · 🎁 ' + l.prize : ''}\` : 'Aucune boule chance.'; };
+    api(\`/api/games/\${code}/host/role\`, { hostToken: token }).then((r) => paintL(r.lucky)).catch(() => {});
+    body.append(sec('⭐ Boule chance', h('p', { style: 'color:var(--text2);margin-bottom:6px', text: 'Un numéro secret : quand il sort, l\\'écran fait une annonce spéciale et, en ligne, un joueur qui l\\'a sur un carton est tiré au sort pour le lot bonus.' }),
+      h('div', { class: 'row' }, ln, lp),
+      h('div', { class: 'row' }, btn('⭐ Enregistrer', async () => { const r = await act('lucky', { n: Number(ln.value), prize: lp.value }); if (r) paintL(r.lucky); }),
+        btn('Supprimer', async () => { await act('lucky', { clear: true }); paintL(null); }, 'btn ghost')), cur));
+
+    // ambiance : réactions + musique
+    const mu = h('select', {}, h('option', { value: 'off', text: 'Pas de musique' }), h('option', { value: 'synth', text: 'Petite mélodie d\\'attente (intégrée)' }), h('option', { value: 'url', text: 'Mon fichier ou flux audio (adresse web)' }));
+    mu.value = S.music;
+    const mUrl = h('input', { type: 'text', placeholder: 'https://… (mp3, flux radio)', value: S.musicUrl || '' });
+    const re = h('input', { type: 'checkbox', style: 'width:22px;height:22px;accent-color:var(--gold)' }); re.checked = S.reactions;
+    body.append(sec('🎶 Musique et réactions', field('Musique pendant les pauses et avant le départ (écran projeté)', mu), field('Adresse du fichier ou du flux', mUrl),
+      h('label', { style: 'display:flex;gap:10px;align-items:center;font-weight:600;margin-bottom:8px' }, re, 'Les joueurs peuvent envoyer des réactions (👏 😱 🎉) qui flottent sur l\\'écran'),
+      btn('Enregistrer', () => act('settings', { music: mu.value, musicUrl: mUrl.value, reactions: re.checked }).then(() => toast('Enregistré ✔'))),
+      h('p', { class: 'tiny', style: 'margin-top:6px', text: 'Les navigateurs exigent un clic sur l\\'écran projeté pour autoriser le son : clique une fois dessus avant de commencer.' })));
+
+    // jeu sur téléphone : coche auto
+    const am = h('select', {}, h('option', { value: 'player', text: 'Au choix de chaque joueur' }), h('option', { value: 'on', text: 'Toujours cocher automatiquement' }), h('option', { value: 'off', text: 'Jamais : le joueur coche lui-même' }));
+    am.value = S.autoMark || 'player';
+    body.append(sec('📱 Coche sur les téléphones', field('Quand un numéro sort…', am),
+      h('p', { class: 'tiny', style: 'margin-bottom:6px', text: 'Avec « Jamais », le message « non tiré » reste actif si tu l\\'as laissé coché à la création.' }),
+      btn('Enregistrer', () => act('settings', { autoMark: am.value }).then(() => toast('Enregistré ✔')))));
+
+    // tables / équipes
+    const tOn = h('input', { type: 'checkbox', style: 'width:22px;height:22px;accent-color:var(--gold)' }); tOn.checked = !!S.teams;
+    const tNames = h('input', { type: 'text', maxlength: 300, placeholder: 'Table 1, Table 2, Table 3…', value: S.teams ? S.teams.names.join(', ') : 'Table 1, Table 2, Table 3, Table 4' });
+    const tN = h('input', { type: 'number', min: 2, max: 12, value: 6, style: 'max-width:90px' });
+    const tRank = h('div', {});
+    const paintTeams = (st) => {
+      tRank.innerHTML = '';
+      if (!st.teams) return;
+      st.teams.scores.forEach((t, i) => tRank.append(h('div', { class: 'team-row' }, h('span', { class: 'rk', text: String(i + 1) }), h('b', { text: t.name }), h('span', { class: 'tiny', text: \`\${t.members} joueur(s)\` }), h('span', { class: 'pts', text: \`\${t.points} pts\` }))));
+      const none = st.players.filter((p) => !p.bot && !p.team).length;
+      if (none) tRank.append(h('p', { class: 'tiny', style: 'margin-top:6px', text: \`\${none} joueur(s) sans table : ils sont invités à en choisir une sur leur téléphone.\` }));
+    };
+    paintTeams(S);
+    body.append(sec('👥 Tables / équipes', h('p', { style: 'color:var(--text2);margin-bottom:6px', text: 'Chaque joueur choisit sa table en s\\'inscrivant. Une table marque 1 point pour une quine, 2 pour une double quine, 3 pour un carton plein, dès qu\\'un de ses joueurs gagne.' }),
+      h('label', { style: 'display:flex;gap:10px;align-items:center;font-weight:600;margin-bottom:8px' }, tOn, 'Jouer par tables'),
+      field('Noms des tables (séparés par des virgules)', tNames),
+      h('div', { class: 'row', style: 'align-items:end' }, field('Générer', tN), btn('Table 1 … N', () => { tNames.value = Array.from({ length: Math.max(2, Math.min(12, Number(tN.value) || 6)) }, (_, i) => 'Table ' + (i + 1)).join(', '); }, 'btn ghost')),
+      btn('Enregistrer', () => act('settings', { teams: { on: tOn.checked, names: tNames.value.split(',').map((x) => x.trim()).filter(Boolean) } }).then((r) => { if (r) { toast('Tables enregistrées ✔'); setTimeout(() => paintTeams(S), 400); } })), tRank));
+
+    // points de reprise
+    const cpBox = h('div', {});
+    const paintCp = (list) => {
+      cpBox.innerHTML = '';
+      if (!list.length) { cpBox.append(h('p', { style: 'color:var(--text2)', text: 'Aucun point de reprise pour l\\'instant : il en est pris un automatiquement avant chaque « Phase suivante » et avant la fin de partie.' })); return; }
+      list.slice().reverse().forEach((c) => cpBox.append(h('div', { class: 'hist-item' }, h('span', { style: 'flex:1', text: \`\${new Date(c.at).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })} · \${c.label}\` }),
+        h('button', { class: 'btn small red', type: 'button', style: 'flex:none;width:auto;margin:0', text: '⏪ Revenir ici', onclick: async () => {
+          if (!confirm('Revenir à ce moment ? Les boules, gagnants et cartons seront remis comme ils étaient.')) return;
+          const r = await act('restore', { id: c.id }); if (r) { paintCp(r.checkpoints); toast('Retour au point de reprise ✔'); }
+        } }))));
+    };
+    api(\`/api/games/\${code}/host/role\`, { hostToken: token }).then((r) => paintCp(r.checkpoints || [])).catch(() => {});
+    body.append(sec('⏪ Points de reprise (retour en arrière)', h('p', { style: 'color:var(--text2);margin-bottom:6px', text: 'Tu as cliqué « Phase suivante » trop vite, ou terminé la partie par erreur ? Reviens à l\\'état d\\'avant. Gardés en mémoire pendant la soirée seulement.' }), cpBox));
+
+    // nouvelle partie
+    body.append(sec('🔁 Nouvelle partie avec les mêmes joueurs', h('p', { style: 'color:var(--text2);margin-bottom:6px', text: 'Remet la partie au départ sans que personne ne rescanne le QR code.' }), btn('🔁 Préparer la nouvelle partie', () => { document.querySelectorAll('.overlay.modal').forEach((e) => e.remove()); openRematch(); })));
+
+    // répétition à blanc
+    const nb = h('input', { type: 'number', min: 1, max: 30, value: 8 });
+    const list = [
+      'Ouvre l\\'écran projeté sur l\\'ordinateur du projecteur, puis clique une fois dessus (autorise le son).',
+      'Scanne le QR code avec 2 ou 3 téléphones (si possible un iPhone et un Android) et inscris-toi.',
+      'Ajoute des joueurs fictifs (ci-dessus), démarre, tire une quinzaine de boules.',
+      'Active la voix sur l\\'écran (🔊), vérifie que l\\'annonce se comprend depuis le fond de la salle.',
+      'Mets en pause 1 minute avec un message, puis reprends.',
+      'Crée un lien co-animateur, ouvre-le sur un second téléphone, tire une boule depuis celui-ci.',
+      'Imprime une planche de cartons papier (série ' + S.serie + '), vérifie un carton par son numéro.',
+      'Teste la sauvegarde (section ci-dessous) et, pour finir, coupe le wifi d\\'un téléphone 10 secondes : il doit se reconnecter seul.',
+    ];
+    body.append(sec('🧪 Répétition à blanc',
+      S.mode === 'online' ? h('div', {}, h('p', { style: 'color:var(--text2);margin-bottom:6px', text: 'Des joueurs fictifs (« (test) ») permettent de répéter seul : cartons, suspense, gagnants, mur des gagnants.' }),
+        h('div', { class: 'row' }, nb, btn('➕ Ajouter', async () => { const r = await act('bots', { count: Number(nb.value) }); if (r) toast(r.added + ' joueur(s) fictif(s) ajouté(s)'); }), btn('Retirer les fictifs', () => act('clearbots'), 'btn ghost'))) : null,
+      h('p', { style: 'margin-top:8px;font-weight:700', text: 'Checklist avant la soirée' }), h('ol', { class: 'checklist' }, list.map((t) => h('li', { text: t })))));
+
+    // sauvegarde
+    const sv = h('p', {});
+    const paintS = (i) => {
+      if (!i) { sv.textContent = ''; return; }
+      const where = i.storage === 'upstash' ? 'Upstash Redis (durable : survit aux redémarrages et redéploiements)' : 'fichier local (effacé à chaque redéploiement sur Render gratuit ; pour garder les parties, branche Upstash)';
+      sv.className = i.ok === false ? 'save-ko' : 'save-ok';
+      sv.textContent = \`Stockage : \${where}. \` + (i.ok === null ? 'Aucune sauvegarde faite depuis le démarrage.' : i.ok ? \`Dernière sauvegarde réussie à \${new Date(i.at).toLocaleTimeString('fr-FR')} (\${Math.round(i.bytes / 1024)} Ko)\${i.verified ? ', relue et vérifiée ✔' : ''}.\` : \`ÉCHEC : \${i.error}\`);
+    };
+    api(\`/api/games/\${code}/host/role\`, { hostToken: token }).then((r) => paintS(r.save)).catch(() => {});
+    body.append(sec('💾 Sauvegarde', sv, btn('🔍 Tester maintenant', async () => { const r = await act('savetest'); if (r) paintS(r.save); }, 'btn ghost')));
+  }
 
   async function openTools() {
-    const sec = (title, ...kids) => h('div', { class: 'tools-sec' }, h('h3', { text: title }), ...kids);
+    const sec = (title, ...kids) => { const d = h('details', { class: 'tools-sec' }, h('summary', { text: title }), ...kids); if (/Pause|Message/.test(title)) d.open = true; return d; };
     const isHost = role === 'host';
     const body = h('div', {});
 
@@ -2591,11 +3305,13 @@ window.Loto = (function () {
 
       body.append(sec('📄 Récapitulatif et historique',
         h('div', { class: 'row' },
-          h('button', { class: 'btn ghost', type: 'button', text: '📄 Récap de cette partie', onclick: async () => { try { openRecap(await api(\`/api/games/\${code}/host/recap\`, { hostToken: token })); } catch (e) { toast(errText(e)); } } }),
-          h('button', { class: 'btn ghost', type: 'button', text: '📜 Mes parties', onclick: openHistory }))));
+          h('button', { class: 'btn ghost', type: 'button', text: '📄 Bilan de la soirée (PDF / CSV)', onclick: async () => { try { openRecap(await api(\`/api/games/\${code}/host/recap\`, { hostToken: token })); } catch (e) { toast(errText(e)); } } }),
+          h('button', { class: 'btn ghost', type: 'button', text: '📜 Mes parties', onclick: openHistory }),
+          h('button', { class: 'btn ghost', type: 'button', text: '📊 Tableau de bord', onclick: openDashboard }))));
     } else {
       body.append(sec('📄 Récapitulatif', h('button', { class: 'btn ghost', type: 'button', text: '📄 Récap de cette partie', onclick: async () => { try { openRecap(await api(\`/api/games/\${code}/host/recap\`, { hostToken: token })); } catch (e) { toast(errText(e)); } } })));
     }
+    toolsMore(body, sec, isHost);
     const ib = installButton();
     if (ib) body.append(sec('📲 Appli', ib));
     modal('🧰 Outils', body);
@@ -2635,6 +3351,7 @@ window.Loto = (function () {
     else { try { localStorage.setItem('loto:draftTheme', JSON.stringify(th)); } catch (_) { /* trop gros */ } }
   }));
   $('#histBtn').addEventListener('click', openHistory);
+  $('#dashBtn').addEventListener('click', openDashboard);
   $('#createBtn').addEventListener('click', async () => {
     $('#setupErr').textContent = '';
     try {
@@ -2711,9 +3428,16 @@ window.Loto = (function () {
   }
   setInterval(() => { if (S && S.paused && S.paused.until) renderBars(S); }, 1000);
 
+  let srvOff = 0;
+  setInterval(() => {
+    const el = $('#autoCount'); if (!el) return;
+    if (!S || !S.autoAt || S.state !== 'running' || S.paused || S.drawing) { el.textContent = S && S.auto && S.state === 'running' ? (S.paused ? '⏸ tirage auto en pause' : '') : ''; return; }
+    el.textContent = \`⏱ prochaine boule dans \${Math.max(0, Math.ceil((S.autoAt - (Date.now() + srvOff)) / 1000))} s\`;
+  }, 250);
+
   function onState(s) {
     const prev = S;
-    S = s;
+    S = s; srvOff = s.now - Date.now();
     const phase = s.program[s.phaseIdx];
     const online = s.mode === 'online';
     const co = role === 'co';
@@ -2780,6 +3504,7 @@ window.Loto = (function () {
       wb.classList.remove('hidden'); wb.innerHTML = '';
       wb.append(h('b', { text: '🏁 Partie terminée' }));
       s.results.forEach((r) => wb.append(h('div', {}, \`\${r.phase}\${r.prize ? ' · 🎁 ' + r.prize : ''} : \`, r.winners.length ? winnersChips(r.winners) : 'gagnant annoncé en salle')));
+      if (!co) wb.append(h('button', { class: 'btn small green', style: 'margin:8px 8px 0 0', text: '🔁 Nouvelle partie, mêmes joueurs', onclick: openRematch }));
       wb.append(h('button', { class: 'btn small ghost', style: 'margin-top:8px', text: '📄 Récap imprimable', onclick: async () => { try { openRecap(await api(\`/api/games/\${code}/host/recap\`, { hostToken: token })); } catch (e) { toast(errText(e)); } } }));
     } else wb.classList.add('hidden');
 
@@ -2800,7 +3525,7 @@ window.Loto = (function () {
       if (!s.players.length) list.append(h('div', { style: 'color:var(--text2);padding:8px', text: 'Personne pour l\\'instant… montre le QR code !' }));
       s.players.forEach((p) => list.append(h('div', { class: 'player click' + (p.online ? '' : ' off'), title: 'Voir ses cartons', onclick: () => openPlayer(p.pid) },
         h('span', { class: 'dot' + (p.online ? ' on' : '') }), h('span', { class: 'av', text: p.avatar }),
-        h('span', { class: 'nm', text: p.pseudo + (p.waiting ? ' (attend)' : '') }),
+        h('span', { class: 'nm', title: (p.badges || []).map((k) => BADGES[k][1]).join(' · '), text: p.pseudo + (p.waiting ? ' (attend)' : '') + (p.badges && p.badges.length ? ' ' + badgeStr(p.badges) : '') + (p.team ? ' · ' + p.team : '') }),
         h('span', { class: 'go', text: p.waiting ? \`\${p.planned} 🎟️\` : \`\${p.cartons} 🎟️\` + (p.toGo != null ? \` · à \${p.toGo}\` : '') + (p.errors ? \` · ⚠️\${p.errors}\` : '') }),
         co ? null : h('button', { class: 'x', title: 'Retirer', text: '✕', onclick: (e) => { e.stopPropagation(); if (confirm('Retirer ' + p.pseudo + ' ?')) act('kick', { pid: p.pid }); } }))));
     }
@@ -2848,6 +3573,20 @@ window.Loto = (function () {
       c.map((r, ri) => h('div', { class: 'c-row' + (m[ri] === 0 ? ' full' : '') }, r.map((num) => h('div', { class: 'c-num ro' + (set.has(num) ? ' marked' : ''), text: String(num) })))))));
   }
 
+  document.addEventListener('keydown', (e) => {
+    if (!S || consoleView.classList.contains('hidden') || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName) || document.querySelector('.overlay.modal')) return;
+    const k = e.key.toLowerCase();
+    const run = (fn) => { e.preventDefault(); if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); fn(); };
+    if (k === ' ') run(() => { if (!$('#drawBtn').disabled) act('draw'); });
+    else if (k === 'a') run(() => { if (role !== 'co') act('settings', { autoInterval: S.auto ? 0 : 8 }).then(() => toast(S.auto ? 'Tirage auto : 8 s' : 'Tirage auto coupé')); });
+    else if (k === 'p') run(() => (S.paused ? act('resume') : act('pause', { msg: 'Pause', minutes: 0 })));
+    else if (k === 'u') run(() => { if (!$('#undoBtn').disabled) act('undo'); });
+    else if (k === 'n') run(() => { if (!$('#nextBtn').classList.contains('hidden')) $('#nextBtn').click(); });
+    else if (k === 'v') run(openVerify);
+    else if (k === 'o') run(openTools);
+  });
+
   /* ---------------- DÉMARRAGE ---------------- */
   (async function init() {
     try { cfg = await api('/api/config'); } catch (_) { cfg = {}; }
@@ -2878,7 +3617,7 @@ window.Loto = (function () {
   '/js/screen.js': {
     type: 'text/javascript; charset=utf-8',
     body: `(function () {
-  const { $, h, api, getCode, playUrl, connectSSE, renderQR, makeBoard, Voice, Sound, applyTheme, confetti } = Loto;
+  const { $, h, api, getCode, playUrl, connectSSE, renderQR, makeBoard, Voice, Sound, applyTheme, confetti, Music, A11y } = Loto;
   const code = getCode();
 
   if (!code) {
@@ -2896,6 +3635,10 @@ window.Loto = (function () {
   let S = null, lastSeq = null, lastLen = 0, wasDrawing = false, overlayKey = '', celebrated = '', hypeKey = '', pauseKey = '', qrBuilt = false, offset = 0;
   let muted = localStorage.getItem('loto:mute') === '1';
 
+  A11y.apply();
+  $('#a11yBtn').style.opacity = A11y.on ? 1 : .55;
+  $('#a11yBtn').addEventListener('click', () => { A11y.set(!A11y.on); $('#a11yBtn').style.opacity = A11y.on ? 1 : .55; renderVoiceBtn(); });
+  A11y.repeat(() => S && S.drawn[S.drawn.length - 1], 15);
   $('#code').textContent = code;
   $('#joinUrl').textContent = playUrl(code).replace(/^https?:\\/\\//, '');
 
@@ -2926,6 +3669,7 @@ window.Loto = (function () {
       h('div', { class: 'wav', text: w.avatar }),
       h('div', { class: 'wname', text: w.pseudo }),
       h('div', { class: 'wsub', text: w.cartons.length > 1 ? \`cartons \${w.cartons.join(', ')}\` : \`carton \${w.cartons[0]}\` }),
+      w.team ? h('div', { class: 'wsub', text: '🏅 ' + w.team }) : null,
       prize ? h('div', { class: 'wprize', text: '🎁 ' + prize }) : null)));
     if (list.length > 16) box.append(h('div', { class: 'orb', text: \`+ \${list.length - 16} autres gagnants\` }));
     return box;
@@ -2978,18 +3722,28 @@ window.Loto = (function () {
 
     // suspense anonyme : personne n'est nommé
     const hy = $('#hype');
-    const hot = online && s.state === 'running' && !s.paused && !s.drawing && s.closest !== null && s.closest <= 2;
+    const dz = online && s.state === 'running' && !s.paused && !s.drawing && s.danger && s.danger.length ? s.danger : [];
+    const hot = online && s.state === 'running' && !s.paused && !s.drawing && (dz.length || (s.closest !== null && s.closest <= 2));
     hy.classList.toggle('hidden', !hot);
     if (hot) {
-      const one = s.closest === 1, c = s.closestCount;
-      const txt = one
-        ? \`🔥 \${c > 1 ? c + ' joueurs sont' : 'Un joueur est'} à 1 numéro de la \${phase} !\`
-        : \`👀 \${c > 1 ? c + ' joueurs sont' : 'Un joueur est'} à 2 numéros de la \${phase}…\`;
+      const wait = (d) => \`\${d.count} joueur\${d.count > 1 ? 's attendent' : ' attend'} le \${d.n}\`;
+      let txt, one = false;
+      if (dz.length) { one = true; txt = '🔥 ' + dz.map(wait).join(' · ') + ' !'; }
+      else txt = \`👀 \${s.closestCount > 1 ? s.closestCount + ' joueurs sont' : 'Un joueur est'} à 2 numéros de la \${phase}…\`;
       hy.textContent = txt;
       hy.classList.toggle('hot', one);
-      const key = s.seq + ':' + s.closest;
-      if (one && hypeKey !== key && !first) { hypeKey = key; Sound.play('hype'); Voice.hype(\`Attention ! \${c > 1 ? 'Des joueurs sont' : 'Un joueur est'} à un numéro de la \${phase} !\`); }
+      const key = s.seq + ':' + (dz.length ? dz.map((d) => d.n + 'x' + d.count).join(',') : 'c' + s.closest);
+      if (one && hypeKey !== key && !first) { hypeKey = key; Sound.play('hype'); Voice.hype(\`Attention ! \${wait(dz[0])} !\`); }
     }
+    renderTeamBoard(s);
+
+    // musique d'attente (pauses et avant le départ), tombola, boule chance
+    const wantMusic = s.music !== 'off' && Sound.enabled && (s.paused || s.state === 'lobby') && s.state !== 'ended';
+    if (wantMusic) Music.start(s.music, s.musicUrl); else Music.stop();
+    if (s.tombola) { if (tombolaSeen !== null && s.tombola.id !== tombolaSeen) showTombola(s.tombola); tombolaSeen = s.tombola.id; }
+    else { tombolaSeen = tombolaSeen === null ? '' : ''; tombolaTimers.forEach(clearTimeout); $('#tombolaBox').classList.add('hidden'); }
+    if (s.luckyHit) { if (luckySeen !== null && s.luckyHit.id !== luckySeen) showLucky(s.luckyHit); luckySeen = s.luckyHit.id; }
+    else { luckySeen = ''; }
 
     // QR (petit, à droite)
     if (!qrBuilt) { renderQR($('#qr'), playUrl(code), 150); qrBuilt = true; }
@@ -3001,12 +3755,25 @@ window.Loto = (function () {
 
     // écrans plein cadre
     if (s.state === 'ended') {
-      setOverlay('ended-' + s.results.length, (o) => {
+      setOverlay('ended-' + s.results.length + '-' + s.partie, (o) => {
         o.append(h('h1', { text: '🏁 MERCI À TOUS !' }));
         const list = h('div', { class: 'results-list' });
         s.results.forEach((r) => list.append(h('div', {}, \`\${r.phase}\${r.prize ? ' · 🎁 ' + r.prize : ''} : \`,
           r.winners.length ? [...new Map(r.winners.map((w) => [w.pid, w])).values()].map((w) => h('span', { class: 'chip' }, h('span', { class: 'av', text: w.avatar }), w.pseudo)) : '🎟️')));
         o.append(list);
+        const st = s.stats;
+        if (st) {
+          const facts = [
+            st.players ? \`\${st.players} joueur\${st.players > 1 ? 's' : ''} · \${st.cartons} cartons\` : '',
+            \`\${st.drawn} numéros tirés\${st.parties > 1 ? ' en ' + st.parties + ' parties' : ''}\`,
+            st.fastest ? \`⚡ Gain le plus rapide : \${st.fastest.phase} au \${st.fastest.atDraw}ᵉ numéro\${st.fastest.pseudo ? ' (' + st.fastest.pseudo + ')' : ''}\` : '',
+            st.near ? \`😅 Le plus souvent à 1 numéro : \${st.near.avatar} \${st.near.pseudo} (\${st.near.n} fois)\` : '',
+            topTeam(s) ? \`🏅 Table gagnante : \${topTeam(s).name} (\${topTeam(s).points} pts)\` : '',
+            s.players.find((p) => (p.badges || []).includes('first')) ? \`🥇 Premier gagnant de la soirée : \${s.players.find((p) => (p.badges || []).includes('first')).avatar} \${s.players.find((p) => (p.badges || []).includes('first')).pseudo}\` : '',
+            s.players.filter((p) => (p.badges || []).includes('loyal')).length ? \`⭐ \${s.players.filter((p) => (p.badges || []).includes('loyal')).length} joueur(s) fidèle(s) depuis la première partie\` : '',
+          ].filter(Boolean);
+          o.append(h('div', { class: 'facts' }, facts.map((f) => h('div', { text: f }))));
+        }
         confetti(100);
       });
     } else if (s.state === 'won') {
@@ -3047,6 +3814,56 @@ window.Loto = (function () {
     }
   }
 
+  const topTeam = (s) => (s.teams && s.teams.scores.length && s.teams.scores[0].points > 0 ? s.teams.scores[0] : null);
+  function renderTeamBoard(s) {
+    const box = $('#teamBoard');
+    box.classList.toggle('hidden', !s.teams);
+    if (!s.teams) { box.dataset.k = ''; return; }
+    const k = JSON.stringify(s.teams.scores); if (box.dataset.k === k) return; box.dataset.k = k;
+    box.innerHTML = ''; box.append(h('div', { class: 'tiny', text: '🏅 Classement des tables' }));
+    s.teams.scores.slice(0, 8).forEach((t, i) => box.append(h('div', { class: 'team-row' }, h('span', { class: 'rk', text: String(i + 1) }), h('b', { text: t.name }), h('span', { class: 'pts', text: \`\${t.points} pts\` }))));
+  }
+  function tickAuto() {
+    const el = $('#autoTimer');
+    if (!S || !S.autoAt || S.state !== 'running' || S.paused || S.drawing) { el.classList.add('hidden'); return; }
+    const sec = Math.max(0, Math.ceil((S.autoAt - (Date.now() + offset)) / 1000));
+    el.classList.remove('hidden'); el.textContent = \`⏱ Prochaine boule dans \${sec} s\`;
+  }
+  setInterval(tickAuto, 250);
+  function floatEmoji(r) {
+    const box = $('#reacts');
+    if (box.children.length > 40) return;
+    const el = h('span', { class: 'float-emoji', text: r.e, style: \`left:\${5 + Math.random() * 90}%;animation-duration:\${3 + Math.random() * 2}s\` });
+    box.append(el); setTimeout(() => el.remove(), 5200);
+  }
+  let tombolaSeen = null, luckySeen = null, tombolaTimers = [], luckyTimer = null;
+  function showTombola(t) {
+    const box = $('#tombolaBox'); box.innerHTML = ''; box.classList.remove('hidden');
+    tombolaTimers.forEach(clearTimeout); tombolaTimers = [];
+    const name = h('div', { class: 'big-name', text: '…' });
+    const extra = h('div', { class: 'orb', style: 'font-size:clamp(1.2rem,3vw,2.2rem)' });
+    box.append(h('h1', { text: '🎁 TOMBOLA' }), t.prize ? h('div', { class: 'wprize', style: 'font-size:clamp(1.4rem,3.5vw,2.6rem)', text: t.prize }) : null, name, extra);
+    Sound.play('draw');
+    const pool = t.kind === 'player' ? (t.names.length ? t.names : [t.pseudo]) : null;
+    const spin = setInterval(() => { name.textContent = pool ? pool[Math.floor(Math.random() * pool.length)] : 'N° ' + String(1 + Math.floor(Math.random() * 9999)).padStart(4, '0'); }, 70);
+    tombolaTimers.push(setTimeout(() => {
+      clearInterval(spin);
+      if (t.kind === 'player') { box.insertBefore(h('div', { class: 'big-av', text: t.avatar }), name); name.textContent = t.pseudo; }
+      else { name.textContent = 'N° ' + String(t.num).padStart(4, '0'); extra.textContent = t.buyer ? 'Acheté par ' + t.buyer : t.ref; }
+      confetti(120); Sound.play('win');
+      Voice.winner(t.kind === 'player' ? \`Tombola ! Bravo \${t.pseudo} !\` : \`Tombola ! Le carton numéro \${t.num} !\`);
+    }, 3200));
+    tombolaTimers.push(setTimeout(() => box.classList.add('hidden'), 17000));
+  }
+  function showLucky(l) {
+    const box = $('#luckyBox'); box.innerHTML = ''; box.classList.remove('hidden');
+    box.append(h('h1', { text: '⭐ BOULE CHANCE !' }), h('div', { class: 'lucky-ball', text: String(l.n) }),
+      l.prize ? h('div', { class: 'wprize', style: 'font-size:clamp(1.6rem,4vw,3rem)', text: '🎁 ' + l.prize }) : null,
+      h('div', { class: 'orb', style: 'font-size:clamp(1.4rem,3.5vw,2.6rem)', text: l.winner ? \`🍀 \${l.winner.avatar} \${l.winner.pseudo}\` : \`Qui a le \${l.n} sur son carton ? Criez !\` }));
+    confetti(100); Sound.play('win');
+    Voice.winner(l.winner ? \`Boule chance ! Le \${l.n} ! Bravo \${l.winner.pseudo} !\` : \`Boule chance ! Le \${l.n} ! Qui l'a sur son carton ?\`);
+    clearTimeout(luckyTimer); luckyTimer = setTimeout(() => box.classList.add('hidden'), 10000);
+  }
   function tickPause() {
     const el = $('#pauseTime');
     if (!el || !S || !S.paused) return;
@@ -3055,7 +3872,7 @@ window.Loto = (function () {
   setInterval(tickPause, 1000);
 
   api('/api/games/' + code).then(() => {
-    connectSSE(\`/api/games/\${code}/events?role=screen\`, onState);
+    connectSSE(\`/api/games/\${code}/events?role=screen\`, onState, (ok) => $('#connBadge').classList.toggle('hidden', ok), { react: floatEmoji });
   }).catch(() => {
     overlay.classList.remove('hidden');
     overlay.append(h('h1', { text: 'Partie introuvable' }), h('p', { class: 'orb', text: 'Le code est faux ou le serveur a redémarré.' }));
@@ -3066,10 +3883,12 @@ window.Loto = (function () {
   '/js/play.js': {
     type: 'text/javascript; charset=utf-8',
     body: `(function () {
-  const { $, h, api, getCode, connectSSE, makeBoard, Voice, toast, confetti, winnersChips, applyTheme, installButton } = Loto;
+  const { $, h, api, getCode, connectSSE, makeBoard, Voice, toast, confetti, winnersChips, applyTheme, installButton, I18n, A11y, badgeStr, BADGES } = Loto;
   const code = getCode();
+  I18n.init(); A11y.apply();
   const views = ['errorView', 'joinView', 'cartonsView', 'gameView', 'specView'];
-  const show = (id) => views.forEach((v) => $('#' + v).classList.toggle('hidden', v !== id));
+  const show = (id) => { views.forEach((v) => $('#' + v).classList.toggle('hidden', v !== id)); document.body.classList.toggle('in-game', id === 'gameView' || id === 'specView'); };
+  document.querySelectorAll('.langSlot').forEach((el) => el.append(Loto.I18n.makeSelect('lang-in')));
   const fail = (title, msg) => { $('#errTitle').textContent = title; $('#errMsg').textContent = msg; show('errorView'); };
 
   if (!code) { location.href = '/'; return; }
@@ -3082,7 +3901,8 @@ window.Loto = (function () {
     hint: localStorage.getItem('loto:optHint') !== '0',
     auto: localStorage.getItem('loto:optAuto') === '1',
   };
-  let wonSeen = '';
+  let wonSeen = '', joinTeams = null;
+  const autoOn = (s) => (s.autoMark === 'on' ? true : s.autoMark === 'off' ? false : opt.auto);
 
   /* ============ INIT ============ */
   (async function init() {
@@ -3090,7 +3910,7 @@ window.Loto = (function () {
     try { info = await api('/api/games/' + code); } catch (_) {
       return fail('Partie introuvable', 'Vérifie le code. Si la partie date un peu, le serveur a peut-être redémarré : demande à l\\'animateur d\\'en créer une nouvelle.');
     }
-    applyTheme(info.theme, code);
+    applyTheme(info.theme, code); joinTeams = info.teams;
     { const ib = installButton(); if (ib) { $('#installJoin').append(ib.cloneNode(true)); $('#installJoin').firstChild.onclick = ib.onclick; } }
     if (info.mode === 'reel') return startSpectator();
     if (sess) {
@@ -3115,13 +3935,18 @@ window.Loto = (function () {
       class: 'avatar-opt' + (a === chosen ? ' sel' : ''), text: a,
       onclick: (e) => { chosen = a; grid.querySelectorAll('.avatar-opt').forEach((x) => x.classList.toggle('sel', x === e.currentTarget)); },
     })));
+    const tf = $('#teamField'); tf.classList.toggle('hidden', !joinTeams);
+    if (joinTeams) { const ts = $('#teamSel'); ts.innerHTML = ''; ts.append(h('option', { value: '', text: 'Choisis ta table…' }), ...joinTeams.map((n) => h('option', { value: n, text: n }))); ts.value = localStorage.getItem('loto:team:' + code) || ''; }
     const join = async () => {
       const pseudo = $('#pseudo').value.trim();
       $('#joinErr').textContent = '';
       if (!pseudo) { $('#joinErr').textContent = 'Choisis un pseudo !'; return; }
+      const team = joinTeams ? $('#teamSel').value : '';
+      if (joinTeams && !team) { $('#joinErr').textContent = 'Choisis ta table !'; return; }
       $('#joinBtn').disabled = true;
       try {
-        const r = await api(\`/api/games/\${code}/join\`, { method: 'POST', body: { pseudo, avatar: chosen } });
+        const r = await api(\`/api/games/\${code}/join\`, { method: 'POST', body: { pseudo, avatar: chosen, team } });
+        if (team) localStorage.setItem('loto:team:' + code, team);
         localStorage.setItem('loto:pseudo', pseudo); localStorage.setItem('loto:avatar', chosen);
         sess = { pid: r.pid, token: r.token };
         localStorage.setItem(sessKey, JSON.stringify(sess));
@@ -3130,7 +3955,7 @@ window.Loto = (function () {
       } catch (e) {
         $('#joinErr').textContent = ({
           pseudo_taken: 'Ce pseudo est déjà pris. Si c\\'est toi, ouvre « J\\'ai déjà rejoint cette partie » plus bas.',
-          ended: 'Cette partie est terminée.', full: 'La partie est pleine.',
+          ended: 'Cette partie est terminée.', full: 'La partie est pleine.', team_required: 'Choisis ta table !',
         })[e.message] || 'Impossible de rejoindre (' + e.message + ')';
         if (e.message === 'pseudo_taken') { $('#recoverBox').open = true; $('#rcPseudo').value = pseudo; }
         $('#joinBtn').disabled = false;
@@ -3270,7 +4095,9 @@ window.Loto = (function () {
       gameInit = true;
       { const ib = installButton(); if (ib) $('#installBox').append(ib); }
       board = makeBoard($('#board'));
-      $('#optHint').checked = opt.hint; $('#optAuto').checked = opt.auto; $('#optVoice').checked = Voice.enabled;
+      $('#optHint').checked = opt.hint; $('#optAuto').checked = opt.auto; $('#optVoice').checked = Voice.enabled; $('#optA11y').checked = A11y.on;
+      $('#optA11y').onchange = (e) => { A11y.set(e.target.checked); $('#optVoice').checked = Voice.enabled; };
+      A11y.repeat(() => S && S.drawn[S.drawn.length - 1], 15);
       if (!Voice.supported) $('#optVoiceRow').classList.add('hidden');
       $('#optHint').onchange = (e) => { opt.hint = e.target.checked; localStorage.setItem('loto:optHint', opt.hint ? '1' : '0'); refresh(); };
       $('#optAuto').onchange = (e) => { opt.auto = e.target.checked; localStorage.setItem('loto:optAuto', opt.auto ? '1' : '0'); if (opt.auto) autoMark(); refresh(); };
@@ -3281,6 +4108,7 @@ window.Loto = (function () {
         document.querySelectorAll('.tab').forEach((x) => x.classList.toggle('sel', x === t));
         $('#p-cartons-view').classList.toggle('hidden', t.dataset.tab !== 'cartons');
         $('#p-board-view').classList.toggle('hidden', t.dataset.tab !== 'board');
+        $('#p-teams-view').classList.toggle('hidden', t.dataset.tab !== 'teams');
       });
       loadMarks();
       es = connectSSE(\`/api/games/\${code}/events?role=player&pid=\${sess.pid}&token=\${sess.token}\`, onState, (ok) => $('#connDot').classList.toggle('on', ok));
@@ -3363,6 +4191,7 @@ window.Loto = (function () {
     Voice.style = s.voiceStyle || 'vivant';
     applyTheme(s.theme, code);
     msgBar($('#msgBar'), s);
+    renderReacts(s); notifyWins(s);
     const prize = (s.prizes && s.prizes[s.phaseIdx]) || '';
     // retiré de la partie ?
     const mine = s.players.find((p) => p.pid === me.pid);
@@ -3385,7 +4214,10 @@ window.Loto = (function () {
       if (navigator.vibrate) navigator.vibrate(60);
       Voice.number(last);
     }
-    if (opt.auto && prev && prev.seq !== s.seq) autoMark();
+    $('#optAuto').parentElement.classList.toggle('hidden', s.autoMark !== 'player');
+    if (autoOn(s) && (!prev || prev.seq !== s.seq || prev.autoMark !== s.autoMark)) autoMark();
+    $('#meBadges').textContent = ' ' + badgeStr(mine.badges); $('#meBadges').title = (mine.badges || []).map((k) => Loto.I18n.tr(BADGES[k][1])).join(' · ');
+    renderTeams(s, mine); renderMyPrizes(s);
     const hist = $('#hist'); hist.innerHTML = '';
     for (let k = 2; k <= 6; k++) { const n = s.drawn[s.drawn.length - k]; if (n) hist.append(h('div', { class: 'h-ball', text: n })); }
     board.update(s.drawn);
@@ -3427,6 +4259,55 @@ window.Loto = (function () {
     refresh();
   }
 
+  /* ============ TABLES / ÉQUIPES, MES LOTS ============ */
+  let askedTeam = false;
+  function renderTeams(s, mine) {
+    const tab = $('#teamTab'); tab.classList.toggle('hidden', !s.teams);
+    if (!s.teams) { $('#teamBox').innerHTML = ''; if (tab.classList.contains('sel')) document.querySelector('.tab[data-tab="cartons"]').click(); return; }
+    const box = $('#teamBox'), key = JSON.stringify([s.teams, mine.team]);
+    if (box.dataset.k === key) return; box.dataset.k = key;
+    box.innerHTML = '';
+    const sel = h('select', { onchange: async (e) => { try { await api(\`/api/games/\${code}/team\`, { method: 'POST', body: { pid: sess.pid, token: sess.token, team: e.target.value } }); localStorage.setItem('loto:team:' + code, e.target.value); } catch (_) { toast('…'); } } },
+      ...s.teams.names.map((n) => h('option', { value: n, text: n })));
+    if (!mine.team) sel.prepend(h('option', { value: '', text: 'Choisis ta table…' }));
+    sel.value = mine.team || '';
+    if (!mine.team) { box.append(h('p', { style: 'color:var(--gold);font-weight:700;margin-bottom:8px', text: 'Tu n\\'as pas encore de table : choisis-en une ci-dessous.' })); if (!askedTeam) { askedTeam = true; toast('🏅 Choisis ta table dans l\\'onglet Tables'); } }
+    box.append(h('h3', { text: '🏅 Classement des tables', style: 'margin-bottom:8px' }));
+    s.teams.scores.forEach((t, i) => box.append(h('div', { class: 'team-row' + (t.name === mine.team ? ' me' : '') },
+      h('span', { class: 'rk', text: String(i + 1) }), h('b', { text: t.name }), h('span', { class: 'tiny', text: \`\${t.members} joueurs\` }), h('span', { class: 'pts', text: \`\${t.points} pts\` }))));
+    box.append(h('div', { class: 'field', style: 'margin-top:12px' }, h('label', { text: 'Changer de table :' }), sel));
+  }
+  function renderMyPrizes(s) {
+    const el = $('#myPrizes');
+    const mineWon = (s.results || []).filter((r) => r.prize && r.winners.some((w) => w.pid === me.pid));
+    el.classList.toggle('hidden', !mineWon.length);
+    if (!mineWon.length) return;
+    const txt = mineWon.map((r) => \`\${r.prize} (\${r.phase})\`).join(' · ');
+    if (el.dataset.k === txt) return; el.dataset.k = txt;
+    el.innerHTML = ''; el.append(h('b', { text: '🎁 Mes lots :' }), ' ' + txt);
+  }
+
+  /* ============ RÉACTIONS, BOULE CHANCE, TOMBOLA ============ */
+  let reactBuilt = false, reactWait = false, seenLucky = null, seenTombola = null;
+  function renderReacts(s) {
+    const row = $('#reactRow'); row.classList.toggle('hidden', !s.reactions);
+    if (reactBuilt) return; reactBuilt = true;
+    ['👏', '😱', '🎉', '❤️', '😂', '🍀'].forEach((e) => row.append(h('button', { class: 'react-btn', text: e, onclick: async () => {
+      if (reactWait) return; reactWait = true; setTimeout(() => { reactWait = false; }, 1200);
+      try { await api(\`/api/games/\${code}/react\`, { method: 'POST', body: { pid: sess.pid, token: sess.token, e } }); } catch (_) { /* trop rapide ou désactivé */ }
+    } })));
+  }
+  function notifyWins(s) {
+    const lid = s.luckyHit ? s.luckyHit.id : '', tid = s.tombola ? s.tombola.id : '';
+    if (seenLucky !== null && lid && lid !== seenLucky) {
+      const w = s.luckyHit.winner;
+      toast(w && me && w.pseudo === me.pseudo ? \`🍀 Boule chance \${s.luckyHit.n} : c'est pour toi !\` : \`⭐ Boule chance : le \${s.luckyHit.n} !\`);
+      if (navigator.vibrate) navigator.vibrate(200);
+    }
+    if (seenTombola !== null && tid && tid !== seenTombola && s.tombola.kind === 'player' && me && s.tombola.pseudo === me.pseudo) toast('🎁 Tu as gagné la tombola !');
+    seenLucky = lid; seenTombola = tid;
+  }
+
   /* ============ MESSAGES DE L'ANIMATEUR (annonce + pause) ============ */
   const barState = new Map();
   function msgBar(el, s) {
@@ -3449,6 +4330,8 @@ window.Loto = (function () {
     $('#specVoice').checked = Voice.enabled;
     if (!Voice.supported) $('#specVoice').parentElement.classList.add('hidden');
     $('#specVoice').onchange = (e) => { if (e.target.checked !== Voice.enabled) Voice.toggle(); };
+    $('#specA11y').checked = A11y.on; $('#specA11y').onchange = (e) => { A11y.set(e.target.checked); $('#specVoice').checked = Voice.enabled; };
+    let specLast = 0; A11y.repeat(() => specLast, 15);
     let prevSeq = null;
     { const ib = installButton(); if (ib) $('#installSpec').append(ib); }
     connectSSE(\`/api/games/\${code}/events?role=spectator\`, (s) => {
@@ -3456,7 +4339,7 @@ window.Loto = (function () {
       applyTheme(s.theme, code);
       msgBar($('#specMsg'), s);
       const phase = s.program[s.phaseIdx];
-      const last = s.drawn[s.drawn.length - 1];
+      const last = s.drawn[s.drawn.length - 1]; specLast = last || 0;
       $('#specPhase').textContent = s.state === 'lobby' ? 'EN ATTENTE' : s.state === 'ended' ? 'TERMINÉ' : phase;
       $('#specCount').textContent = s.drawn.length;
       const big = $('#specBall');
