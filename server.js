@@ -13,7 +13,9 @@ const PORT = process.env.PORT || 3000;
 
 const AVATARS = ['🦊', '🐼', '🐯', '🦁', '🐸', '🐵', '🐧', '🦄', '🐙', '🦉', '🐢', '🐶',
   '🐱', '🐰', '🐨', '🦖', '🐝', '🦋', '🐬', '🦈', '🐳', '🦜', '🐲', '👽',
-  '🤖', '👻', '🎃', '🧙', '🧛', '🥷', '🤠', '😎'];
+  '🤖', '👻', '🎃', '🧙', '🧛', '🥷', '🤠', '😎',
+  '🦒', '🐘', '🦓', '🐊', '🦀', '🐞', '🦔', '🦦', '🐻', '🐷', '🐮', '🐔', '🦆', '🦅', '🐺', '🦝',
+  '🍀', '⭐', '🔥', '🌈', '🍕', '🎸', '⚽', '🚀', '🎲', '👑', '🥳', '🤩'];
 const PHASES = { 'QUINE': 1, 'DOUBLE QUINE': 2, 'CARTON PLEIN': 3 };
 const MAX_GAMES = 300;
 const MAX_PLAYERS = 300;
@@ -66,9 +68,42 @@ function uniqueCarton(g) {
     if (!g.sigs.has(sig)) { g.sigs.add(sig); return c; }
   }
 }
-function dealCartons(g, p) {
-  p.cartons = Array.from({ length: g.cartonsPerPlayer }, () => uniqueCarton(g));
+// Cartons d'un joueur = cartons choisis par lui (plan.custom) + cartons tirés au sort (plan.random)
+function buildCartons(g, p, keepRandom) {
+  if (!(keepRandom && p.rand.length === p.plan.random)) {
+    p.rand = Array.from({ length: p.plan.random }, () => uniqueCarton(g));
+  }
+  p.cartons = [...p.plan.custom, ...p.rand];
   p.waiting = false;
+}
+// Carton choisi par le joueur : 3 lignes de 5 numéros, 15 numéros différents entre 1 et 90
+function validCarton(c) {
+  if (!Array.isArray(c) || c.length !== 3) return null;
+  const all = [], rows = [];
+  for (const r of c) {
+    if (!Array.isArray(r) || r.length !== 5) return null;
+    const rr = r.map(Number);
+    if (rr.some((n) => !Number.isInteger(n) || n < 1 || n > 90)) return null;
+    all.push(...rr);
+    rows.push(rr.sort((a, b) => a - b));
+  }
+  return new Set(all).size === 15 ? rows : null;
+}
+// Modifiable tant que rien n'est tiré (ou si le joueur attend la manche suivante) => personne ne peut changer ses cartons en cours de jeu
+function editable(g, p) { return g.state !== 'ended' && (g.drawn.length === 0 || p.waiting); }
+// Combien de numéros il manque au meilleur carton du joueur pour la phase en cours (suivi pour l'animateur)
+function progress(g, p) {
+  if (g.mode !== 'online' || !g.drawn.length || !p.cartons.length || g.state === 'lobby') return null;
+  const need = PHASES[g.program[g.phaseIdx]] || 1;
+  const set = new Set(g.drawn);
+  let best = 15;
+  for (const c of p.cartons) {
+    const m = c.map((r) => r.reduce((a, n) => a + (set.has(n) ? 0 : 1), 0)).sort((a, b) => a - b);
+    let sum = 0;
+    for (let i = 0; i < need; i++) sum += m[i];
+    if (sum < best) best = sum;
+  }
+  return best;
 }
 
 /* ---------- état de partie ---------- */
@@ -78,7 +113,9 @@ function createGame(opts) {
     hostToken: rand(16),
     mode: opts.mode,
     program: opts.program,
-    cartonsPerPlayer: opts.cartonsPerPlayer,
+    maxCartons: opts.maxCartons,
+    allowCustom: opts.allowCustom,
+    checkMarks: opts.checkMarks,
     suspense: opts.suspense,
     autoInterval: opts.autoInterval,
     state: 'lobby', // lobby | running | won | ended
@@ -117,10 +154,13 @@ function publicState(g) {
     results: g.results,
     auto: g.autoInterval,
     suspense: g.suspense,
-    cartonsPerPlayer: g.cartonsPerPlayer,
+    maxCartons: g.maxCartons,
+    allowCustom: g.allowCustom,
+    checkMarks: g.checkMarks,
     players: [...g.players.values()].map((p) => ({
       pid: p.pid, pseudo: p.pseudo, avatar: p.avatar,
       online: p.conns > 0, waiting: p.waiting, cartons: p.cartons.length,
+      planned: p.plan.random + p.plan.custom.length, toGo: progress(g, p), errors: p.errors,
     })),
   };
 }
@@ -189,7 +229,7 @@ function newManche(g) {
   g.drawn = [];
   g.seq++;
   g.sigs.clear();
-  for (const p of g.players.values()) dealCartons(g, p);
+  for (const p of g.players.values()) buildCartons(g, p, false);
 }
 function nextPhase(g) {
   if (g.state !== 'running' && g.state !== 'won') return;
@@ -207,7 +247,11 @@ function cleanPseudo(s) {
   return String(s || '').replace(/[\u0000-\u001f\u007f<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 16);
 }
 function meView(g, p) {
-  return { pid: p.pid, pseudo: p.pseudo, avatar: p.avatar, cartons: p.cartons, waiting: p.waiting, manche: g.manche };
+  return {
+    pid: p.pid, pseudo: p.pseudo, avatar: p.avatar, cartons: p.cartons, waiting: p.waiting, manche: g.manche,
+    plan: p.plan, customCount: p.plan.custom.length, editable: editable(g, p),
+    maxCartons: g.maxCartons, allowCustom: g.allowCustom,
+  };
 }
 function authPlayer(g, pid, token) {
   const p = g.players.get(String(pid || ''));
@@ -252,7 +296,9 @@ async function handleApi(req, res, url) {
     const num = (v, min, max, def) => { v = Number(v); return Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : def; };
     const g = createGame({
       mode, program,
-      cartonsPerPlayer: Math.round(num(b.cartonsPerPlayer, 1, 6, 3)),
+      maxCartons: Math.round(num(b.maxCartons, 1, 50, 20)),
+      allowCustom: b.allowCustom !== false,
+      checkMarks: b.checkMarks !== false,
       suspense: num(b.suspense, 0, 6, 2),
       autoInterval: Math.round(num(b.autoInterval, 0, 60, 0)),
     });
@@ -286,21 +332,59 @@ async function handleApi(req, res, url) {
     const low = pseudo.toLowerCase();
     if ([...g.players.values()].some((p) => p.pseudo.toLowerCase() === low)) return send(res, 409, { error: 'pseudo_taken' });
     const avatar = AVATARS.includes(b.avatar) ? b.avatar : AVATARS[crypto.randomInt(AVATARS.length)];
-    const p = { pid: rand(6), token: rand(16), pseudo, avatar, conns: 0, cartons: [], waiting: false };
-    if (g.drawn.length === 0) dealCartons(g, p); else p.waiting = true; // arrivée en cours de manche : on attend la prochaine
+    const p = {
+      pid: rand(6), token: rand(16), pseudo, avatar, conns: 0, cartons: [], rand: [], waiting: false, errors: 0,
+      plan: { random: Math.min(3, g.maxCartons), custom: [] }, // par défaut : 3 cartons au sort, modifiable ensuite
+    };
+    if (g.drawn.length === 0) buildCartons(g, p, false); else p.waiting = true; // arrivée en cours de manche : on attend la prochaine
     g.players.set(p.pid, p);
     broadcast(g);
     return send(res, 201, { ...meView(g, p), token: p.token });
   }
 
-  if (sub === 'reroll' && req.method === 'POST') {
+  // Le joueur choisit ses cartons : N au sort + cartons qu'il compose lui-même
+  if (sub === 'cartons' && req.method === 'POST') {
     const b = await readBody(req);
     const p = authPlayer(g, b.pid, b.token);
     if (!p) return send(res, 404, { error: 'unknown_player' });
-    if (g.drawn.length > 0 || p.waiting) return send(res, 403, { error: 'already_started' });
-    dealCartons(g, p);
+    if (!editable(g, p)) return send(res, 403, { error: 'locked' });
+    const random = Math.round(Number(b.random));
+    if (!Number.isInteger(random) || random < 0 || random > g.maxCartons) return send(res, 400, { error: 'bad_count' });
+    const custom = [];
+    if (Array.isArray(b.custom) && b.custom.length) {
+      if (!g.allowCustom) return send(res, 403, { error: 'no_custom' });
+      for (const c of b.custom.slice(0, g.maxCartons + 1)) {
+        const v = validCarton(c);
+        if (!v) return send(res, 400, { error: 'bad_carton' });
+        custom.push(v);
+      }
+    }
+    if (random + custom.length < 1) return send(res, 400, { error: 'need_one' });
+    if (random + custom.length > g.maxCartons) return send(res, 400, { error: 'too_many' });
+    p.plan = { random, custom };
+    if (g.drawn.length === 0 && !p.waiting) buildCartons(g, p, !b.reroll);
     broadcast(g);
     return send(res, 200, meView(g, p));
+  }
+
+  // Contrôle des cochages : le joueur a tapé un numéro qui n'est pas (encore) sorti
+  if (sub === 'mark' && req.method === 'POST') {
+    const b = await readBody(req);
+    const p = authPlayer(g, b.pid, b.token);
+    if (!p) return send(res, 404, { error: 'unknown_player' });
+    const n = Number(b.n);
+    if (!g.checkMarks || g.drawn.includes(n)) return send(res, 200, { ok: true });
+    p.errors++;
+    broadcast(g);
+    return send(res, 200, { ok: false, errors: p.errors, warn: p.errors % 3 === 0 });
+  }
+
+  // L'animateur consulte les cartons d'un joueur (transparence : pas de triche possible)
+  if (sub === 'host' && seg[4] === 'cartons' && req.method === 'GET') {
+    if (!safeEq(g.hostToken, req.headers['x-host-token'] || '')) return send(res, 403, { error: 'forbidden' });
+    const p = g.players.get(String(url.searchParams.get('pid') || ''));
+    if (!p) return send(res, 404, { error: 'unknown_player' });
+    return send(res, 200, { pid: p.pid, pseudo: p.pseudo, avatar: p.avatar, cartons: p.cartons, customCount: p.plan.custom.length, waiting: p.waiting, manche: g.manche });
   }
 
   if (sub === 'host' && req.method === 'POST') {
@@ -434,12 +518,14 @@ const FILES = {
     </div>
 
     <div class="row">
-      <div class="field" id="cppField"><label for="cpp">Cartons par joueur</label><input type="number" id="cpp" min="1" max="6" value="3"></div>
+      <div class="field" id="cppField"><label for="cpp">Cartons max / joueur</label><input type="number" id="cpp" min="1" max="50" value="20"></div>
       <div class="field"><label for="suspense">Suspense (secondes)</label>
         <select id="suspense"><option value="0">Aucun</option><option value="1">1 s</option><option value="2" selected>2 s</option><option value="3">3 s</option><option value="4">4 s</option></select></div>
       <div class="field"><label for="auto">Tirage automatique</label>
         <select id="auto"><option value="0" selected>Non (clic à chaque boule)</option><option value="5">Toutes les 5 s</option><option value="8">Toutes les 8 s</option><option value="10">Toutes les 10 s</option><option value="15">Toutes les 15 s</option></select></div>
     </div>
+    <label id="customField" style="display:flex;gap:10px;align-items:center;margin-bottom:14px;font-weight:600"><input type="checkbox" id="allowCustom" checked style="width:22px;height:22px;accent-color:var(--gold)"> Les joueurs peuvent aussi choisir eux-mêmes les numéros de leurs cartons</label>
+    <label id="checkField" style="display:flex;gap:10px;align-items:center;margin-bottom:14px;font-weight:600"><input type="checkbox" id="checkMarks" checked style="width:22px;height:22px;accent-color:var(--gold)"> Contrôler les cochages : message « non tiré » si un joueur coche un numéro pas encore sorti, avertissement toutes les 3 erreurs</label>
     <button class="btn big" id="createBtn">🚀 CRÉER LA PARTIE</button>
     <p id="setupErr" style="color:#ff8a80;font-weight:700;text-align:center"></p>
   </div>
@@ -496,6 +582,12 @@ const FILES = {
       <div class="player-list" id="players"></div>
     </div>
   </aside>
+</div>
+
+<!-- Cartons d'un joueur (suivi animateur) -->
+<div id="pModal" class="overlay hidden" style="justify-content:flex-start;overflow-y:auto">
+  <div class="row" style="width:min(1100px,96vw);flex:none"><div id="pHead" style="text-align:left"></div><button class="btn ghost" id="pClose" style="width:auto;flex:none;margin:0">✕ Fermer</button></div>
+  <div class="cartons-grid" id="pCartons"></div>
 </div>
 
 <script src="/js/common.js"></script>
@@ -584,6 +676,36 @@ const FILES = {
     </div>
   </div>
 
+  <!-- Choix des cartons -->
+  <div id="cartonsView" class="page hidden">
+    <h2 style="text-align:center;font-size:1.9rem;margin-bottom:4px">🎟️ TES CARTONS</h2>
+    <p class="orb" style="text-align:center;color:var(--text2);margin-bottom:12px">Maximum <b id="maxC" style="color:var(--gold)"></b> cartons</p>
+    <div class="card" style="margin-bottom:12px;padding:16px">
+      <span class="label">🎲 Cartons tirés au sort</span>
+      <div class="stepper"><button id="rMinus" type="button">−</button><div class="val" id="rVal">3</div><button id="rPlus" type="button">+</button></div>
+      <div class="quick" id="quick"></div>
+    </div>
+    <div class="card" id="customCard" style="margin-bottom:12px;padding:16px">
+      <span class="label">✍️ Cartons que je compose moi-même</span>
+      <div id="customList"></div>
+      <button class="btn ghost" id="addCustom" type="button" style="margin:0">➕ Créer un carton (je choisis mes 15 numéros)</button>
+    </div>
+    <div class="total" id="totalLine"></div>
+    <button class="btn big" id="saveCartons">✅ VALIDER MES CARTONS</button>
+    <button class="btn ghost" id="rerollCartons">🎲 Valider et retirer de nouveaux numéros au sort</button>
+    <button class="btn ghost hidden" id="cancelCartons">Annuler</button>
+    <p id="cartonsErr" style="color:#ff8a80;font-weight:700;text-align:center"></p>
+  </div>
+
+  <!-- Éditeur d'un carton -->
+  <div id="editorView" class="overlay hidden">
+    <h2>✍️ Choisis tes 15 numéros</h2>
+    <div class="carton"><div class="carton-h"><span>TON CARTON</span><span id="edCount">0 / 15</span></div><div id="edRows"></div></div>
+    <div class="picker" id="picker"></div>
+    <div class="row" style="width:min(430px,95vw)"><button class="btn ghost" id="edRandom" type="button" style="margin:0">🎲 Compléter au hasard</button><button class="btn red" id="edCancel" type="button" style="margin:0">Annuler</button></div>
+    <button class="btn big" id="edOk" type="button" style="width:min(430px,95vw)" disabled>AJOUTER CE CARTON</button>
+  </div>
+
   <!-- Jeu (joueur en ligne) -->
   <div id="gameView" class="hidden">
     <div class="p-top">
@@ -602,10 +724,12 @@ const FILES = {
         <div id="waiting" class="waiting hidden">⏳ La partie est déjà commencée.<br>Tu recevras tes cartons à la prochaine manche !</div>
         <div id="lobbyMsg" class="waiting hidden">⏳ En attente du départ de l'animateur…</div>
         <div id="cartons"></div>
-        <button class="btn ghost hidden" id="rerollBtn">🎲 Changer mes cartons</button>
+        <button class="btn ghost hidden" id="editBtn" style="margin-top:10px">✏️ Modifier mes cartons</button>
+        <div class="tiny" id="cartonCount" style="text-align:center;margin-bottom:8px"></div>
         <div class="p-opts" style="margin-top:10px">
           <label><input type="checkbox" id="optHint" checked> Surligner les numéros sortis</label>
           <label><input type="checkbox" id="optAuto"> Cocher automatiquement</label>
+          <label><input type="checkbox" id="optCompact"> Affichage compact (2 cartons par ligne)</label>
           <label id="optVoiceRow"><input type="checkbox" id="optVoice"> Annoncer les numéros à voix haute</label>
         </div>
         <p style="text-align:center;color:var(--text2);margin-top:10px;font-size:.9rem">Touche un numéro pour le cocher. Les gagnants sont détectés automatiquement par le serveur 🏆</p>
@@ -630,6 +754,7 @@ const FILES = {
     </div>
   </div>
 
+  <div id="warnOv" class="overlay hidden" style="z-index:70"></div>
   <div id="overlay" class="overlay hidden"></div>
   <script src="/js/common.js"></script>
   <script src="/js/play.js"></script>
@@ -1210,7 +1335,7 @@ input:focus, select:focus { outline: 3px solid rgba(212,175,55,.45); }
 .last-balls { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
 
 /* ---------- avatars / joueurs ---------- */
-.avatar-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; }
+.avatar-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; max-height: 32vh; overflow-y: auto; padding: 4px; border-radius: 12px; background: rgba(0,0,0,.2); }
 .avatar-opt { font-size: 1.7rem; background: var(--bg2); border: 3px solid transparent; border-radius: 12px; padding: 4px 0; cursor: pointer; text-align: center; line-height: 1.3; }
 .avatar-opt.sel { border-color: var(--gold); background: var(--felt); transform: scale(1.1); box-shadow: 0 0 14px var(--gold); }
 .player-list { overflow-y: auto; min-height: 0; flex: 1; }
@@ -1333,6 +1458,43 @@ body.play { padding-bottom: 80px; }
   .mode-choice { grid-template-columns: 1fr; }
   .avatar-grid { grid-template-columns: repeat(6, 1fr); }
 }
+
+/* ---------- choix des cartons (joueur) ---------- */
+.stepper { display: flex; align-items: center; justify-content: center; gap: 14px; margin: 8px 0 12px; }
+.stepper button { width: 58px; height: 58px; border-radius: 50%; border: 3px solid var(--gold); background: var(--bg2); color: var(--gold); font-size: 2rem; font-family: 'Black Ops One', cursive; cursor: pointer; line-height: 1; }
+.stepper button:active { transform: scale(.9); }
+.stepper .val { font-family: 'Black Ops One', cursive; font-size: 3.2rem; color: var(--gold); min-width: 92px; text-align: center; }
+.quick { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+.quick .btn { margin: 0; }
+.cust { display: flex; align-items: center; gap: 10px; background: rgba(0,0,0,.3); border-radius: 12px; padding: 8px 10px; margin-bottom: 8px; }
+.cust .mini { flex: 1; font-weight: 700; font-size: .85rem; line-height: 1.35; }
+.total { text-align: center; font-family: 'Black Ops One', cursive; font-size: 1.4rem; color: var(--gold); margin: 12px 0; }
+.picker { display: grid; grid-template-columns: repeat(10, 1fr); gap: 4px; width: min(430px, 95vw); margin: 8px 0; }
+.pk { aspect-ratio: 1; border-radius: 8px; border: 2px solid var(--gold-d); background: #fff; color: #2c1e0f; font-family: 'Black Ops One', cursive; font-size: .85rem; cursor: pointer; padding: 0; }
+.pk.used { background: var(--felt); color: var(--text); border-color: var(--gold); }
+#editorView { justify-content: flex-start; overflow-y: auto; gap: 8px; }
+#editorView .carton { width: min(430px, 95vw); margin: 0; }
+
+/* ---------- suivi des cartons par l'animateur ---------- */
+.c-num.ro { cursor: default; }
+.c-num.ro:active { transform: none; }
+.cartons-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; width: min(1100px, 96vw); }
+.cartons-grid .carton { margin: 0; }
+.cartons-grid .c-num { font-size: 1rem; border-width: 2px; }
+.player .go { font-size: .8rem; color: var(--gold); font-weight: 700; white-space: nowrap; }
+.player.click { cursor: pointer; }
+.player.click:hover { background: rgba(212,175,55,.2); }
+
+/* ---------- affichage compact (beaucoup de cartons) ---------- */
+#cartons.compact { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+#cartons.compact .carton { margin: 0; padding: 6px; border-radius: 12px; }
+#cartons.compact .carton-h { font-size: .8rem; margin-bottom: 4px; }
+#cartons.compact .c-row { gap: 3px; margin-bottom: 3px; padding: 2px; border-radius: 8px; }
+#cartons.compact .c-num { font-size: .85rem; border-width: 2px; }
+
+/* ---------- mauvais cochage ---------- */
+.c-num.wrong { animation: shake .4s; border-color: #e53935 !important; box-shadow: 0 0 14px #e53935; }
+@keyframes shake { 0%,100% { transform: translateX(0); } 20%,60% { transform: translateX(-6px); } 40%,80% { transform: translateX(6px); } }
 `,
   },
   '/js/common.js': {
@@ -1509,6 +1671,8 @@ window.Loto = (function () {
     mode = el.dataset.mode;
     document.querySelectorAll('.mode-opt').forEach((o) => o.classList.toggle('sel', o === el));
     $('#cppField').classList.toggle('hidden', mode === 'reel');
+    $('#customField').classList.toggle('hidden', mode === 'reel');
+    $('#checkField').classList.toggle('hidden', mode === 'reel');
   }));
   $('#addPhase').addEventListener('click', () => { if (program.length < 12) { program.push('QUINE'); renderProgram(); } });
   $('#presetClassic').addEventListener('click', () => { program = ['QUINE', 'DOUBLE QUINE', 'CARTON PLEIN']; renderProgram(); });
@@ -1517,7 +1681,7 @@ window.Loto = (function () {
     try {
       const r = await api('/api/games', {
         method: 'POST',
-        body: { mode, program, cartonsPerPlayer: Number($('#cpp').value), suspense: Number($('#suspense').value), autoInterval: Number($('#auto').value) },
+        body: { mode, program, maxCartons: Number($('#cpp').value), allowCustom: $('#allowCustom').checked, checkMarks: $('#checkMarks').checked, suspense: Number($('#suspense').value), autoInterval: Number($('#auto').value) },
       });
       session = { code: r.code, token: r.hostToken };
       localStorage.setItem('loto:host', JSON.stringify(session));
@@ -1647,15 +1811,58 @@ window.Loto = (function () {
     $('#playersBlock').classList.toggle('hidden', !online);
     if (online) {
       const on = s.players.filter((p) => p.online).length;
-      $('#playersTitle').textContent = \`Joueurs · \${on} connecté\${on > 1 ? 's' : ''} / \${s.players.length} inscrit\${s.players.length > 1 ? 's' : ''}\`;
+      const totalC = s.players.reduce((a, p) => a + p.cartons, 0);
+      $('#playersTitle').textContent = \`Joueurs · \${on} connecté\${on > 1 ? 's' : ''} / \${s.players.length} inscrit\${s.players.length > 1 ? 's' : ''} · \${totalC} cartons en jeu\`;
       const list = $('#players'); list.innerHTML = '';
       if (!s.players.length) list.append(h('div', { style: 'color:var(--text2);padding:8px', text: 'Personne pour l\\'instant… montre le QR code !' }));
-      s.players.forEach((p) => list.append(h('div', { class: 'player' + (p.online ? '' : ' off') },
+      s.players.forEach((p) => list.append(h('div', { class: 'player click' + (p.online ? '' : ' off'), title: 'Voir ses cartons', onclick: () => openPlayer(p.pid) },
         h('span', { class: 'dot' + (p.online ? ' on' : '') }), h('span', { class: 'av', text: p.avatar }),
         h('span', { class: 'nm', text: p.pseudo + (p.waiting ? ' (attend)' : '') }),
-        h('button', { class: 'x', title: 'Retirer', text: '✕', onclick: () => { if (confirm('Retirer ' + p.pseudo + ' ?')) act('kick', { pid: p.pid }); } }))));
+        h('span', { class: 'go', text: p.waiting ? \`\${p.planned} 🎟️\` : \`\${p.cartons} 🎟️\` + (p.toGo != null ? \` · à \${p.toGo}\` : '') + (p.errors ? \` · ⚠️\${p.errors}\` : '') }),
+        h('button', { class: 'x', title: 'Retirer', text: '✕', onclick: (e) => { e.stopPropagation(); if (confirm('Retirer ' + p.pseudo + ' ?')) act('kick', { pid: p.pid }); } }))));
     }
     renderVoice();
+    refreshView();
+  }
+
+  /* ---------------- CARTONS D'UN JOUEUR (suivi anti-triche) ---------------- */
+  let viewPid = null, viewData = null;
+  async function loadView() {
+    try { viewData = await api(\`/api/games/\${code}/host/cartons?pid=\${viewPid}\`, { hostToken: token }); } catch (_) { viewData = null; }
+  }
+  async function openPlayer(pid) {
+    viewPid = pid; await loadView();
+    if (!viewData) { viewPid = null; return; }
+    $('#pModal').classList.remove('hidden'); renderView();
+  }
+  function closeView() { viewPid = null; viewData = null; $('#pModal').classList.add('hidden'); }
+  $('#pClose').addEventListener('click', closeView);
+  function refreshView() {
+    if (!viewPid) return;
+    const pl = S.players.find((p) => p.pid === viewPid);
+    if (!pl) return closeView();
+    if (!viewData || viewData.manche !== S.manche || viewData.cartons.length !== pl.cartons) loadView().then(renderView); else renderView();
+  }
+  function renderView() {
+    if (!viewPid || !viewData) return;
+    const set = new Set(S.drawn);
+    const phase = S.program[S.phaseIdx];
+    const need = { 'QUINE': 1, 'DOUBLE QUINE': 2, 'CARTON PLEIN': 3 }[phase] || 1;
+    const info = viewData.cartons.map((c, i) => {
+      const m = c.map((r) => r.filter((n) => !set.has(n)).length);
+      const sorted = [...m].sort((a, b) => a - b);
+      let miss = 0; for (let k = 0; k < need; k++) miss += sorted[k];
+      return { c, i, m, miss };
+    }).sort((a, b) => a.miss - b.miss || a.i - b.i);
+    const n = viewData.cartons.length;
+    $('#pHead').innerHTML = '';
+    $('#pHead').append(chip({ avatar: viewData.avatar, pseudo: viewData.pseudo }),
+      h('div', { style: 'margin-top:6px;color:var(--text2)' }, \`\${n} carton\${n > 1 ? 's' : ''} · \${viewData.customCount} choisi\${viewData.customCount > 1 ? 's' : ''} par le joueur · triés du plus proche de la \${phase}\`));
+    const box = $('#pCartons'); box.innerHTML = '';
+    if (!n) box.append(h('div', { class: 'waiting', text: 'Ce joueur attend la prochaine manche pour recevoir ses cartons.' }));
+    info.forEach(({ c, i, m, miss }) => box.append(h('div', { class: 'carton' },
+      h('div', { class: 'carton-h' }, h('span', { text: \`CARTON \${i + 1} \${i < viewData.customCount ? '✍️' : '🎲'}\` }), h('span', { text: miss === 0 ? '✔ complet' : \`reste \${miss}\` })),
+      c.map((r, ri) => h('div', { class: 'c-row' + (m[ri] === 0 ? ' full' : '') }, r.map((num) => h('div', { class: 'c-num ro' + (set.has(num) ? ' marked' : ''), text: String(num) })))))));
   }
 
   /* ---------------- DÉMARRAGE ---------------- */
@@ -1788,7 +1995,7 @@ window.Loto = (function () {
     body: `(function () {
   const { $, h, api, getCode, connectSSE, makeBoard, Voice, toast, confetti, winnersChips } = Loto;
   const code = getCode();
-  const views = ['errorView', 'joinView', 'gameView', 'specView'];
+  const views = ['errorView', 'joinView', 'cartonsView', 'gameView', 'specView'];
   const show = (id) => views.forEach((v) => $('#' + v).classList.toggle('hidden', v !== id));
   const fail = (title, msg) => { $('#errTitle').textContent = title; $('#errMsg').textContent = msg; show('errorView'); };
 
@@ -1797,7 +2004,7 @@ window.Loto = (function () {
   const sessKey = 'loto:player:' + code;
   let sess = null;
   try { sess = JSON.parse(localStorage.getItem(sessKey) || 'null'); } catch (_) {}
-  let me = null, S = null, es = null, marks = new Set(), lastSeq = null, cartonEls = [];
+  let me = null, S = null, es = null, marks = new Set(), cartonEls = [], gameInit = false, board = null;
   const opt = {
     hint: localStorage.getItem('loto:optHint') !== '0',
     auto: localStorage.getItem('loto:optAuto') === '1',
@@ -1819,7 +2026,7 @@ window.Loto = (function () {
     showJoin();
   })();
 
-  /* ============ INSCRIPTION ============ */
+  /* ============ INSCRIPTION (pseudo + avatar) ============ */
   async function showJoin() {
     show('joinView');
     $('#joinCode').textContent = code;
@@ -1844,7 +2051,7 @@ window.Loto = (function () {
         sess = { pid: r.pid, token: r.token };
         localStorage.setItem(sessKey, JSON.stringify(sess));
         me = r;
-        startGame();
+        showCartons(true);
       } catch (e) {
         $('#joinErr').textContent = ({
           pseudo_taken: 'Ce pseudo est déjà pris, choisis-en un autre.',
@@ -1857,54 +2064,178 @@ window.Loto = (function () {
     $('#pseudo').onkeydown = (e) => { if (e.key === 'Enter') join(); };
   }
 
+  /* ============ CHOIX DES CARTONS ============ */
+  let draft = null;
+  const remaining = () => me.maxCartons - draft.custom.length;
+
+  function showCartons(first) {
+    show('cartonsView');
+    draft = { random: me.plan.random, custom: me.plan.custom.map((c) => c.map((r) => r.slice())) };
+    $('#maxC').textContent = me.maxCartons;
+    $('#customCard').classList.toggle('hidden', !me.allowCustom);
+    $('#cancelCartons').classList.toggle('hidden', first);
+    $('#cartonsErr').textContent = '';
+    renderDraft();
+  }
+  function renderDraft() {
+    draft.random = Math.max(0, Math.min(draft.random, remaining()));
+    $('#rVal').textContent = draft.random;
+    const q = $('#quick'); q.innerHTML = '';
+    [1, 2, 3, 5, 10, 20, 30, 50].filter((n) => n <= remaining()).forEach((n) =>
+      q.append(h('button', { type: 'button', class: 'btn small ' + (n === draft.random ? 'green' : 'ghost'), text: String(n), onclick: () => { draft.random = n; renderDraft(); } })));
+    const list = $('#customList'); list.innerHTML = '';
+    draft.custom.forEach((c, i) => list.append(h('div', { class: 'cust' },
+      h('div', { class: 'mini' }, c.map((r) => h('div', { text: r.slice().sort((a, b) => a - b).join(' · ') }))),
+      h('button', { type: 'button', class: 'btn red small', text: '✕', onclick: () => { draft.custom.splice(i, 1); renderDraft(); } }))));
+    const total = draft.random + draft.custom.length;
+    $('#totalLine').textContent = \`Total : \${total} carton\${total > 1 ? 's' : ''} / \${me.maxCartons}\`;
+    $('#saveCartons').disabled = total < 1;
+    $('#rerollCartons').disabled = total < 1;
+    $('#addCustom').disabled = total >= me.maxCartons;
+  }
+  $('#rMinus').onclick = () => { draft.random--; renderDraft(); };
+  $('#rPlus').onclick = () => { draft.random++; renderDraft(); };
+  $('#cancelCartons').onclick = () => backToGame();
+
+  async function saveCartons(reroll) {
+    $('#cartonsErr').textContent = '';
+    try {
+      me = await api(\`/api/games/\${code}/cartons\`, { method: 'POST', body: { pid: sess.pid, token: sess.token, random: draft.random, custom: draft.custom, reroll } });
+      backToGame();
+    } catch (e) {
+      $('#cartonsErr').textContent = ({
+        locked: 'Trop tard : les cartons sont verrouillés une fois la partie commencée.',
+        need_one: 'Prends au moins un carton.', too_many: 'Trop de cartons.', bad_carton: 'Un de tes cartons est invalide.',
+      })[e.message] || 'Erreur (' + e.message + ')';
+    }
+  }
+  $('#saveCartons').onclick = () => saveCartons(false);
+  $('#rerollCartons').onclick = () => saveCartons(true);
+
+  /* ---------- éditeur d'un carton ---------- */
+  let slots = [], cur = 0;
+  $('#addCustom').onclick = () => { slots = Array(15).fill(null); cur = 0; $('#editorView').classList.remove('hidden'); renderEditor(); };
+  $('#edCancel').onclick = () => $('#editorView').classList.add('hidden');
+  $('#edRandom').onclick = () => {
+    const used = new Set(slots.filter(Boolean));
+    const pool = []; for (let n = 1; n <= 90; n++) if (!used.has(n)) pool.push(n);
+    for (let i = pool.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [pool[i], pool[j]] = [pool[j], pool[i]]; }
+    slots = slots.map((v) => v || pool.pop());
+    renderEditor();
+  };
+  $('#edOk').onclick = () => {
+    draft.custom.push([0, 1, 2].map((r) => slots.slice(r * 5, r * 5 + 5).sort((a, b) => a - b)));
+    $('#editorView').classList.add('hidden');
+    renderDraft();
+  };
+  function pick(n) {
+    const at = slots.indexOf(n);
+    if (at >= 0) { slots[at] = null; cur = at; }
+    else {
+      slots[cur] = n;
+      const next = slots.findIndex((v, i) => v === null && i > cur);
+      const any = slots.findIndex((v) => v === null);
+      cur = next >= 0 ? next : (any >= 0 ? any : cur);
+    }
+    renderEditor();
+  }
+  function renderEditor() {
+    const rows = $('#edRows'); rows.innerHTML = '';
+    for (let r = 0; r < 3; r++) {
+      rows.append(h('div', { class: 'c-row' }, [0, 1, 2, 3, 4].map((k) => {
+        const i = r * 5 + k;
+        return h('div', { class: 'c-num' + (slots[i] ? ' marked' : '') + (i === cur ? ' hint' : ''), text: slots[i] ? String(slots[i]) : '', onclick: () => { cur = i; renderEditor(); } });
+      })));
+    }
+    const pk = $('#picker'); pk.innerHTML = '';
+    const used = new Set(slots.filter(Boolean));
+    for (let n = 1; n <= 90; n++) pk.append(h('button', { type: 'button', class: 'pk' + (used.has(n) ? ' used' : ''), text: String(n), onclick: () => pick(n) }));
+    const done = slots.filter(Boolean).length;
+    $('#edCount').textContent = \`\${done} / 15\`;
+    $('#edOk').disabled = done < 15;
+  }
+
   /* ============ JEU (en ligne) ============ */
   const marksKey = () => \`loto:marks:\${code}:\${sess.pid}:\${me.manche}\`;
   function loadMarks() { try { marks = new Set(JSON.parse(localStorage.getItem(marksKey()) || '[]')); } catch (_) { marks = new Set(); } }
   function saveMarks() { localStorage.setItem(marksKey(), JSON.stringify([...marks])); }
+  const isCompact = () => {
+    const p = localStorage.getItem('loto:optCompact');
+    return p === null ? me.cartons.length > 8 : p === '1';
+  };
 
-  let board = null;
+  function backToGame() {
+    loadMarks();
+    startGame();
+  }
+
   function startGame() {
     show('gameView');
     $('#meAv').textContent = me.avatar;
     $('#mePseudo').textContent = me.pseudo;
-    board = makeBoard($('#board'));
-    $('#optHint').checked = opt.hint; $('#optAuto').checked = opt.auto; $('#optVoice').checked = Voice.enabled;
-    if (!Voice.supported) $('#optVoiceRow').classList.add('hidden');
-    $('#optHint').onchange = (e) => { opt.hint = e.target.checked; localStorage.setItem('loto:optHint', opt.hint ? '1' : '0'); refresh(); };
-    $('#optAuto').onchange = (e) => { opt.auto = e.target.checked; localStorage.setItem('loto:optAuto', opt.auto ? '1' : '0'); if (opt.auto) autoMark(); refresh(); };
-    $('#optVoice').onchange = (e) => { if (e.target.checked !== Voice.enabled) Voice.toggle(); };
-    document.querySelectorAll('.tab').forEach((t) => t.onclick = () => {
-      document.querySelectorAll('.tab').forEach((x) => x.classList.toggle('sel', x === t));
-      $('#p-cartons-view').classList.toggle('hidden', t.dataset.tab !== 'cartons');
-      $('#p-board-view').classList.toggle('hidden', t.dataset.tab !== 'board');
-    });
-    $('#rerollBtn').onclick = async () => {
-      try { me = await api(\`/api/games/\${code}/reroll\`, { method: 'POST', body: sess }); loadMarks(); buildCartons(); refresh(); toast('Nouveaux cartons 🎲'); }
-      catch (_) { toast('Trop tard, la partie a commencé'); }
-    };
-    loadMarks();
+    if (!gameInit) {
+      gameInit = true;
+      board = makeBoard($('#board'));
+      $('#optHint').checked = opt.hint; $('#optAuto').checked = opt.auto; $('#optVoice').checked = Voice.enabled;
+      if (!Voice.supported) $('#optVoiceRow').classList.add('hidden');
+      $('#optHint').onchange = (e) => { opt.hint = e.target.checked; localStorage.setItem('loto:optHint', opt.hint ? '1' : '0'); refresh(); };
+      $('#optAuto').onchange = (e) => { opt.auto = e.target.checked; localStorage.setItem('loto:optAuto', opt.auto ? '1' : '0'); if (opt.auto) autoMark(); refresh(); };
+      $('#optVoice').onchange = (e) => { if (e.target.checked !== Voice.enabled) Voice.toggle(); };
+      $('#optCompact').onchange = (e) => { localStorage.setItem('loto:optCompact', e.target.checked ? '1' : '0'); $('#cartons').classList.toggle('compact', e.target.checked); };
+      $('#editBtn').onclick = () => showCartons(false);
+      document.querySelectorAll('.tab').forEach((t) => t.onclick = () => {
+        document.querySelectorAll('.tab').forEach((x) => x.classList.toggle('sel', x === t));
+        $('#p-cartons-view').classList.toggle('hidden', t.dataset.tab !== 'cartons');
+        $('#p-board-view').classList.toggle('hidden', t.dataset.tab !== 'board');
+      });
+      loadMarks();
+      es = connectSSE(\`/api/games/\${code}/events?role=player&pid=\${sess.pid}&token=\${sess.token}\`, onState, (ok) => $('#connDot').classList.toggle('on', ok));
+    }
     buildCartons();
-    if (es) es.close();
-    es = connectSSE(\`/api/games/\${code}/events?role=player&pid=\${sess.pid}&token=\${sess.token}\`, onState, (ok) => $('#connDot').classList.toggle('on', ok));
+    if (S) onState(S);
   }
 
   function buildCartons() {
     const box = $('#cartons'); box.innerHTML = ''; cartonEls = [];
+    const compact = isCompact();
+    $('#optCompact').checked = compact;
+    box.classList.toggle('compact', compact);
+    const n = me.cartons.length;
+    $('#cartonCount').textContent = n ? \`🎟️ \${n} carton\${n > 1 ? 's' : ''} en jeu\` : '';
     me.cartons.forEach((c, ci) => {
-      const rows = c.map((row) => h('div', { class: 'c-row' }, row.map((n) => {
-        const el = h('div', { class: 'c-num', 'data-n': n, 'data-c': ci, text: String(n) });
+      const rows = c.map((row) => h('div', { class: 'c-row' }, row.map((num) => {
+        const el = h('div', { class: 'c-num', 'data-n': num, 'data-c': ci, text: String(num) });
         el.addEventListener('click', () => {
-          const k = ci + ':' + n;
-          if (marks.has(k)) marks.delete(k); else marks.add(k);
+          const k = ci + ':' + num;
+          if (marks.has(k)) marks.delete(k);
+          else if (S && S.checkMarks && !S.drawn.includes(num)) { wrongMark(num, el); return; } // numéro pas encore tiré
+          else marks.add(k);
           saveMarks(); refresh();
           if (navigator.vibrate) navigator.vibrate(12);
         });
         return el;
       })));
-      const card = h('div', { class: 'carton' }, h('div', { class: 'carton-h' }, h('span', { text: \`CARTON \${ci + 1}\` }), h('span', { class: 'cnt', text: '' })), rows);
+      const card = h('div', { class: 'carton' }, h('div', { class: 'carton-h' }, h('span', { text: \`CARTON \${ci + 1}\${ci < me.customCount ? ' ✍️' : ''}\` }), h('span', { class: 'cnt', text: '' })), rows);
       cartonEls.push({ card, rows, cnt: card.querySelector('.cnt') });
       box.append(card);
     });
+  }
+
+  // Le joueur coche un numéro qui n'est pas sorti : message, et avertissement toutes les 3 erreurs
+  async function wrongMark(num, el) {
+    el.classList.remove('wrong'); void el.offsetWidth; el.classList.add('wrong');
+    setTimeout(() => el.classList.remove('wrong'), 600);
+    toast(\`❌ Le \${num} n'a pas été tiré !\`);
+    if (navigator.vibrate) navigator.vibrate([80, 60, 80]);
+    try {
+      const r = await api(\`/api/games/\${code}/mark\`, { method: 'POST', body: { pid: sess.pid, token: sess.token, n: num } });
+      if (r.warn) {
+        const ov = $('#warnOv'); ov.innerHTML = ''; ov.classList.remove('hidden');
+        ov.append(h('h1', { text: '⚠️ ATTENTION' }),
+          h('div', { class: 'display', style: 'font-size:1.5rem;color:var(--text);max-width:420px', text: \`\${r.errors} numéros cochés alors qu'ils n'ont pas été tirés. Vérifie bien tes cartons !\` }),
+          h('button', { class: 'btn big', style: 'max-width:320px', text: "J'AI COMPRIS", onclick: () => ov.classList.add('hidden') }));
+      }
+    } catch (_) { /* hors ligne : le message local suffit */ }
   }
 
   function autoMark() {
@@ -1963,7 +2294,7 @@ window.Loto = (function () {
 
     $('#waiting').classList.toggle('hidden', !mine.waiting);
     $('#lobbyMsg').classList.toggle('hidden', !(s.state === 'lobby' && !mine.waiting));
-    $('#rerollBtn').classList.toggle('hidden', !(s.drawn.length === 0 && !mine.waiting));
+    $('#editBtn').classList.toggle('hidden', !(s.state !== 'ended' && (s.drawn.length === 0 || mine.waiting)));
 
     // gagnants
     const bar = $('#winBar');
